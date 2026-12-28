@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import { createApp } from '../src/app.js';
-import { createDriveService } from '../src/services/driveService.js';
+import { createDriveService, parseServiceAccountJson } from '../src/services/driveService.js';
 
 const FOLDER_ID = 'folder_poison_radio_123';
 const GENRE_METAL_ID = 'folder_genre_metal';
@@ -340,4 +340,17 @@ test('Retorna 503 DRIVE_NOT_CONFIGURED cuando faltan credenciales de Google Driv
   const body = await res.json();
   assert.equal(body.code, 'DRIVE_NOT_CONFIGURED');
   assert.ok(Array.isArray(body.missing) && body.missing.length > 0);
+});
+
+test('parseServiceAccountJson acepta JSON plano, base64, comillas externas y saltos de línea', () => {
+  const sample = { client_email: 'bot@test.iam.gserviceaccount.com', private_key: 'line1\\nline2' };
+  const rawJson = JSON.stringify(sample);
+  const b64 = Buffer.from(rawJson, 'utf8').toString('base64');
+
+  assert.equal(parseServiceAccountJson(rawJson).private_key, 'line1\nline2');
+  assert.equal(parseServiceAccountJson(`"${b64}"`).client_email, sample.client_email);
+  assert.equal(
+    parseServiceAccountJson(`${b64.slice(0, 20)}\n${b64.slice(20)}`).client_email,
+    sample.client_email
+  );
 });

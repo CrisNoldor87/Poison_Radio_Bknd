@@ -62,13 +62,48 @@ export function formatTrackTitle(fileName = '') {
   return base.trim() || fileName;
 }
 
-function parseServiceAccountJson(raw) {
+function stripOuterQuotes(value) {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function normalizeCredentials(parsed) {
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Credenciales vacías');
+  }
+  if (typeof parsed.private_key === 'string') {
+    parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+  }
+  return parsed;
+}
+
+export function parseServiceAccountJson(raw) {
+  const cleaned = stripOuterQuotes(String(raw || '').replace(/^\uFEFF/, ''));
+
+  const tryJson = (text) => {
+    const first = JSON.parse(text);
+    if (typeof first === 'string') {
+      return normalizeCredentials(JSON.parse(first));
+    }
+    return normalizeCredentials(first);
+  };
+
   try {
-    return JSON.parse(raw);
+    return tryJson(cleaned);
   } catch {
     try {
-      const decoded = Buffer.from(raw, 'base64').toString('utf8');
-      return JSON.parse(decoded);
+      const compactBase64 = cleaned.replace(/\s+/g, '');
+      const decoded = Buffer.from(compactBase64, 'base64')
+        .toString('utf8')
+        .replace(/^\uFEFF/, '')
+        .trim();
+      return tryJson(decoded);
     } catch {
       throw new DriveConfigError(
         'GOOGLE_SERVICE_ACCOUNT_JSON no contiene un JSON válido (ni texto plano ni base64).'

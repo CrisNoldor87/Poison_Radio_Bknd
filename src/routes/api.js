@@ -21,6 +21,13 @@ function mapUpstreamError(err) {
       message: 'Límite de peticiones de Google Drive alcanzado temporalmente. Intenta de nuevo en unos segundos.',
     };
   }
+  if (reason === 'accessNotConfigured') {
+    return {
+      status: 503,
+      message:
+        'Google Drive API no está habilitada en tu proyecto de Google Cloud. Habilítala en Google Cloud Console y reintenta.',
+    };
+  }
   if (statusCode === 401 || statusCode === 403) {
     return {
       status: 403,

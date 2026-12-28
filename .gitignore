@@ -1,0 +1,17 @@
+# Dependencias
+node_modules/
+
+# Variables de entorno y secretos
+.env
+.env.local
+.env.*.local
+
+# Credenciales de Google Cloud (NUNCA subir al repositorio)
+credentials/
+*service-account*.json
+*.pem
+
+# Logs y temporales
+npm-debug.log*
+.DS_Store
+Thumbs.db

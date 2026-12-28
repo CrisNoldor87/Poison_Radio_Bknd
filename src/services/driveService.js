@@ -3,6 +3,9 @@ import path from 'node:path';
 import { google } from 'googleapis';
 
 const DRIVE_READONLY_SCOPES = ['https://www.googleapis.com/auth/drive.readonly'];
+const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';
+const PARENT_QUERY_BATCH_SIZE = 20;
+const MAX_FOLDER_DEPTH = 8;
 
 const AUDIO_EXTENSION_MIME_MAP = {
   '.mp3': 'audio/mpeg',
@@ -44,7 +47,7 @@ export function resolveAudioMimeType(fileName = '', driveMimeType = '') {
 }
 
 export function isSupportedAudioFile(file) {
-  if (!file || file.mimeType === 'application/vnd.google-apps.folder') {
+  if (!file || file.mimeType === FOLDER_MIME_TYPE) {
     return false;
   }
   return resolveAudioMimeType(file.name, file.mimeType) !== null;
@@ -75,6 +78,10 @@ function escapeDriveQueryValue(value) {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
+function naturalCompare(a = '', b = '') {
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+}
+
 export function createDriveService(config, options = {}) {
   const {
     driveClient: injectedDriveClient = null,
@@ -82,7 +89,8 @@ export function createDriveService(config, options = {}) {
   } = options;
 
   let cachedDriveClient = injectedDriveClient;
-  let tracksCache = { data: null, expiresAt: 0 };
+  let tracksCache = { tracks: null, genres: null, expiresAt: 0 };
+  let allowedFolderIds = new Set(config.googleDriveFolderId ? [config.googleDriveFolderId] : []);
   const metadataCache = new Map();
 
   function getConfigurationStatus() {
@@ -140,74 +148,199 @@ export function createDriveService(config, options = {}) {
     return cachedDriveClient;
   }
 
-  async function listTracks({ forceRefresh = false } = {}) {
-    const currentTime = now();
-    if (!forceRefresh && tracksCache.data && tracksCache.expiresAt > currentTime) {
-      return {
-        tracks: tracksCache.data,
-        cached: true,
-      };
-    }
+  async function listChildrenBatch(drive, parentIds) {
+    const parentsClause = parentIds
+      .map((id) => `'${escapeDriveQueryValue(id)}' in parents`)
+      .join(' or ');
+    const query = `(${parentsClause}) and trashed = false`;
 
-    const drive = getDriveClient();
-    const folderId = escapeDriveQueryValue(config.googleDriveFolderId);
-    const query = `'${folderId}' in parents and trashed = false`;
-
-    const allFiles = [];
+    const files = [];
     let pageToken;
 
     do {
       const response = await drive.files.list({
         q: query,
-        fields: 'nextPageToken, files(id, name, mimeType, size, modifiedTime)',
-        orderBy: 'name_natural',
-        pageSize: 100,
+        fields: 'nextPageToken, files(id, name, mimeType, size, modifiedTime, parents)',
+        pageSize: 1000,
         pageToken,
         supportsAllDrives: true,
         includeItemsFromAllDrives: true,
       });
 
       const batch = response.data?.files || [];
-      allFiles.push(...batch);
+      files.push(...batch);
       pageToken = response.data?.nextPageToken || undefined;
     } while (pageToken);
 
-    const tracks = allFiles
-      .filter(isSupportedAudioFile)
-      .map((file) => {
-        const mimeType = resolveAudioMimeType(file.name, file.mimeType);
-        const size = Number.parseInt(file.size, 10);
-        const normalized = {
-          id: file.id,
-          name: file.name,
-          title: formatTrackTitle(file.name),
-          mimeType,
-          size: Number.isFinite(size) ? size : 0,
-          modifiedTime: file.modifiedTime || null,
-          streamUrl: `/api/stream/${encodeURIComponent(file.id)}`,
-        };
+    return files;
+  }
 
-        // Precargamos la caché de metadatos para acelerar el primer play/seek
-        metadataCache.set(file.id, {
-          data: {
-            ...normalized,
-            parents: [config.googleDriveFolderId],
-          },
-          expiresAt: currentTime + config.metadataCacheTtlMs,
-        });
+  async function listTracks({ forceRefresh = false } = {}) {
+    const currentTime = now();
+    if (!forceRefresh && tracksCache.tracks && tracksCache.expiresAt > currentTime) {
+      return {
+        tracks: tracksCache.tracks,
+        genres: tracksCache.genres,
+        cached: true,
+      };
+    }
 
-        return normalized;
+    const drive = getDriveClient();
+    const rootFolderId = config.googleDriveFolderId;
+
+    const folderMetaById = new Map();
+    folderMetaById.set(rootFolderId, {
+      id: rootFolderId,
+      genre: 'General',
+      pathParts: [],
+    });
+
+    const visitedFolderIds = new Set([rootFolderId]);
+    let currentLevelIds = [rootFolderId];
+    const discoveredAudio = [];
+    const seenAudioIds = new Set();
+
+    for (let depth = 0; depth < MAX_FOLDER_DEPTH && currentLevelIds.length > 0; depth++) {
+      const nextLevelIds = [];
+
+      for (let i = 0; i < currentLevelIds.length; i += PARENT_QUERY_BATCH_SIZE) {
+        const batchIds = currentLevelIds.slice(i, i + PARENT_QUERY_BATCH_SIZE);
+        const children = await listChildrenBatch(drive, batchIds);
+
+        for (const file of children) {
+          const parentId =
+            (Array.isArray(file.parents) &&
+              file.parents.find((pid) => folderMetaById.has(pid))) ||
+            (batchIds.length === 1 ? batchIds[0] : null);
+
+          const parentMeta = parentId ? folderMetaById.get(parentId) : null;
+          if (!parentMeta) {
+            continue;
+          }
+
+          if (file.mimeType === FOLDER_MIME_TYPE) {
+            if (!visitedFolderIds.has(file.id)) {
+              visitedFolderIds.add(file.id);
+              const pathParts = [...parentMeta.pathParts, file.name];
+              folderMetaById.set(file.id, {
+                id: file.id,
+                genre: pathParts[0] || 'General',
+                pathParts,
+              });
+              nextLevelIds.push(file.id);
+            }
+          } else if (isSupportedAudioFile(file) && !seenAudioIds.has(file.id)) {
+            seenAudioIds.add(file.id);
+            discoveredAudio.push({
+              file,
+              parentId,
+              genre: parentMeta.genre,
+              folder: parentMeta.pathParts.join(' / ') || 'General',
+            });
+          }
+        }
+      }
+
+      currentLevelIds = nextLevelIds;
+    }
+
+    discoveredAudio.sort(
+      (a, b) =>
+        naturalCompare(a.genre, b.genre) ||
+        naturalCompare(a.folder, b.folder) ||
+        naturalCompare(a.file.name, b.file.name)
+    );
+
+    allowedFolderIds = visitedFolderIds;
+
+    const tracks = discoveredAudio.map(({ file, parentId, genre, folder }) => {
+      const mimeType = resolveAudioMimeType(file.name, file.mimeType);
+      const size = Number.parseInt(file.size, 10);
+      const normalized = {
+        id: file.id,
+        name: file.name,
+        title: formatTrackTitle(file.name),
+        genre,
+        folder,
+        mimeType,
+        size: Number.isFinite(size) ? size : 0,
+        modifiedTime: file.modifiedTime || null,
+        streamUrl: `/api/stream/${encodeURIComponent(file.id)}`,
+      };
+
+      metadataCache.set(file.id, {
+        data: {
+          ...normalized,
+          parents: file.parents?.length ? file.parents : [parentId],
+        },
+        expiresAt: currentTime + config.metadataCacheTtlMs,
       });
 
+      return normalized;
+    });
+
+    const genres = [...new Set(tracks.map((track) => track.genre))].sort(naturalCompare);
+
     tracksCache = {
-      data: tracks,
+      tracks,
+      genres,
       expiresAt: currentTime + config.tracksCacheTtlMs,
     };
 
     return {
       tracks,
+      genres,
       cached: false,
     };
+  }
+
+  async function isAncestorOfRoot(drive, parents = []) {
+    if (!config.googleDriveFolderId) {
+      return true;
+    }
+
+    const queue = parents.filter(Boolean);
+    const checked = new Set();
+    let steps = 0;
+
+    while (queue.length > 0 && steps < MAX_FOLDER_DEPTH * 2) {
+      const folderId = queue.shift();
+      if (allowedFolderIds.has(folderId)) {
+        return true;
+      }
+      if (checked.has(folderId)) {
+        continue;
+      }
+      checked.add(folderId);
+      steps += 1;
+
+      try {
+        const res = await drive.files.get({
+          fileId: folderId,
+          fields: 'id, parents, trashed',
+          supportsAllDrives: true,
+        });
+        const folder = res.data;
+        if (!folder || folder.trashed) {
+          continue;
+        }
+        if (Array.isArray(folder.parents)) {
+          for (const nextParent of folder.parents) {
+            if (allowedFolderIds.has(nextParent)) {
+              allowedFolderIds.add(folderId);
+              return true;
+            }
+            if (!checked.has(nextParent)) {
+              queue.push(nextParent);
+            }
+          }
+        }
+      } catch {
+        // Si no podemos inspeccionar un ancestro, simplemente no autorizamos esa rama
+      }
+    }
+
+    return false;
   }
 
   async function getTrackMetadata(fileId) {
@@ -234,11 +367,12 @@ export function createDriveService(config, options = {}) {
     }
 
     const file = response.data;
-    const inConfiguredFolder =
-      !config.googleDriveFolderId ||
-      (Array.isArray(file?.parents) && file.parents.includes(config.googleDriveFolderId));
+    if (!file || file.trashed || !isSupportedAudioFile(file)) {
+      throw new TrackNotFoundError();
+    }
 
-    if (!file || file.trashed || !inConfiguredFolder || !isSupportedAudioFile(file)) {
+    const inConfiguredTree = await isAncestorOfRoot(drive, file.parents || []);
+    if (!inConfiguredTree) {
       throw new TrackNotFoundError();
     }
 
@@ -289,7 +423,8 @@ export function createDriveService(config, options = {}) {
   }
 
   function clearCaches() {
-    tracksCache = { data: null, expiresAt: 0 };
+    tracksCache = { tracks: null, genres: null, expiresAt: 0 };
+    allowedFolderIds = new Set(config.googleDriveFolderId ? [config.googleDriveFolderId] : []);
     metadataCache.clear();
   }
 

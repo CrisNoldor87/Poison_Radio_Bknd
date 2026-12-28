@@ -58,13 +58,19 @@ export function createApiRouter(driveService) {
   router.get('/tracks', async (req, res) => {
     try {
       const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1';
-      const { tracks, cached } = await driveService.listTracks({ forceRefresh });
+      const genreFilter = typeof req.query.genre === 'string' ? req.query.genre.trim().toLowerCase() : '';
+      const { tracks, genres, cached } = await driveService.listTracks({ forceRefresh });
+
+      const filteredTracks = genreFilter
+        ? tracks.filter((track) => (track.genre || '').toLowerCase() === genreFilter)
+        : tracks;
 
       res.setHeader('Cache-Control', 'no-cache');
       res.json({
-        count: tracks.length,
+        count: filteredTracks.length,
         cached,
-        tracks,
+        genres,
+        tracks: filteredTracks,
       });
     } catch (err) {
       const mapped = mapUpstreamError(err);

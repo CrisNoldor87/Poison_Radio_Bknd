@@ -5,6 +5,9 @@ import { createApp } from '../src/app.js';
 import { createDriveService } from '../src/services/driveService.js';
 
 const FOLDER_ID = 'folder_poison_radio_123';
+const GENRE_METAL_ID = 'folder_genre_metal';
+const ARTIST_SABBATH_ID = 'folder_artist_sabbath';
+const GENRE_POSTPUNK_ID = 'folder_genre_postpunk';
 const SAMPLE_AUDIO = Buffer.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'utf8'); // 26 bytes
 
 function createMockDrive() {
@@ -14,22 +17,43 @@ function createMockDrive() {
     media: [],
   };
 
-  const filesById = {
+  const itemsById = {
+    [GENRE_METAL_ID]: {
+      id: GENRE_METAL_ID,
+      name: 'Metal',
+      mimeType: 'application/vnd.google-apps.folder',
+      parents: [FOLDER_ID],
+      trashed: false,
+    },
+    [ARTIST_SABBATH_ID]: {
+      id: ARTIST_SABBATH_ID,
+      name: 'Sabbath',
+      mimeType: 'application/vnd.google-apps.folder',
+      parents: [GENRE_METAL_ID],
+      trashed: false,
+    },
+    [GENRE_POSTPUNK_ID]: {
+      id: GENRE_POSTPUNK_ID,
+      name: 'Post punk',
+      mimeType: 'application/vnd.google-apps.folder',
+      parents: [FOLDER_ID],
+      trashed: false,
+    },
     track_mp3_001: {
       id: 'track_mp3_001',
-      name: '01 - Poison - Talk Dirty To Me.mp3',
+      name: '01 - Paranoid.mp3',
       mimeType: 'audio/mpeg',
       size: String(SAMPLE_AUDIO.length),
-      parents: [FOLDER_ID],
+      parents: [ARTIST_SABBATH_ID],
       trashed: false,
       modifiedTime: '2026-01-10T10:00:00.000Z',
     },
     track_flac_002: {
       id: 'track_flac_002',
-      name: '02 - Every Rose Has Its Thorn.flac',
+      name: '02 - Bizarre Love Triangle.flac',
       mimeType: 'application/octet-stream',
       size: String(SAMPLE_AUDIO.length),
-      parents: [FOLDER_ID],
+      parents: [GENRE_POSTPUNK_ID],
       trashed: false,
       modifiedTime: '2026-01-11T10:00:00.000Z',
     },
@@ -55,15 +79,12 @@ function createMockDrive() {
     files: {
       async list(params) {
         calls.list.push(params);
-        return {
-          data: {
-            files: [
-              filesById.track_mp3_001,
-              filesById.track_flac_002,
-              filesById.notes_txt_003,
-            ],
-          },
-        };
+        const matchedParents = [...params.q.matchAll(/'([^']+)' in parents/g)].map((m) => m[1]);
+        const parentSet = new Set(matchedParents);
+        const files = Object.values(itemsById).filter(
+          (item) => !item.trashed && item.parents.some((pid) => parentSet.has(pid))
+        );
+        return { data: { files } };
       },
       async get(params, options = {}) {
         if (params.alt === 'media') {
@@ -91,7 +112,7 @@ function createMockDrive() {
         }
 
         calls.metadata.push(params);
-        const file = filesById[params.fileId];
+        const file = itemsById[params.fileId];
         if (!file) {
           const err = new Error('Not Found');
           err.code = 404;
@@ -117,7 +138,7 @@ async function startTestServer(app) {
   });
 }
 
-test('API completa: /health, /tracks, /stream/:fileId (200, 206, 416, HEAD, seguridad y CORS)', async (t) => {
+test('API completa: /health, /tracks recursivo, /stream/:fileId (200, 206, 416, HEAD, seguridad y CORS)', async (t) => {
   const { driveClient, calls } = createMockDrive();
   const config = {
     nodeEnv: 'test',
@@ -140,7 +161,7 @@ test('API completa: /health, /tracks, /stream/:fileId (200, 206, 416, HEAD, segu
     assert.equal(body.driveConfigured, true);
   });
 
-  await t.test('GET /api/tracks lista solo pistas de audio, usa caché y soporta refresh=true', async () => {
+  await t.test('GET /api/tracks recorre subcarpetas anidadas, agrupa géneros, usa caché y soporta ?genre y ?refresh=true', async () => {
     const res1 = await fetch(`${server.baseUrl}/api/tracks`, {
       headers: { Origin: 'http://localhost:5173' },
     });
@@ -150,39 +171,48 @@ test('API completa: /health, /tracks, /stream/:fileId (200, 206, 416, HEAD, segu
     const body1 = await res1.json();
     assert.equal(body1.cached, false);
     assert.equal(body1.count, 2);
+    assert.deepEqual(body1.genres, ['Metal', 'Post punk']);
     assert.deepEqual(
       body1.tracks.map((track) => ({
         id: track.id,
         title: track.title,
+        genre: track.genre,
+        folder: track.folder,
         mimeType: track.mimeType,
         streamUrl: track.streamUrl,
       })),
       [
         {
           id: 'track_mp3_001',
-          title: '01 - Poison - Talk Dirty To Me',
+          title: '01 - Paranoid',
+          genre: 'Metal',
+          folder: 'Metal / Sabbath',
           mimeType: 'audio/mpeg',
           streamUrl: '/api/stream/track_mp3_001',
         },
         {
           id: 'track_flac_002',
-          title: '02 - Every Rose Has Its Thorn',
+          title: '02 - Bizarre Love Triangle',
+          genre: 'Post punk',
+          folder: 'Post punk',
           mimeType: 'audio/flac',
           streamUrl: '/api/stream/track_flac_002',
         },
       ]
     );
-    assert.equal(calls.list.length, 1);
+    const listCallsAfterFirst = calls.list.length;
 
-    const res2 = await fetch(`${server.baseUrl}/api/tracks`);
+    const res2 = await fetch(`${server.baseUrl}/api/tracks?genre=Metal`);
     const body2 = await res2.json();
     assert.equal(body2.cached, true);
-    assert.equal(calls.list.length, 1);
+    assert.equal(body2.count, 1);
+    assert.equal(body2.tracks[0].id, 'track_mp3_001');
+    assert.equal(calls.list.length, listCallsAfterFirst);
 
     const res3 = await fetch(`${server.baseUrl}/api/tracks?refresh=true`);
     const body3 = await res3.json();
     assert.equal(body3.cached, false);
-    assert.equal(calls.list.length, 2);
+    assert.ok(calls.list.length > listCallsAfterFirst);
   });
 
   await t.test('GET /api/stream/:fileId sin Range retorna 200 OK y el stream completo', async () => {
@@ -193,6 +223,16 @@ test('API completa: /health, /tracks, /stream/:fileId (200, 206, 416, HEAD, segu
     assert.equal(res.headers.get('content-length'), '26');
     const text = await res.text();
     assert.equal(text, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+  });
+
+  await t.test('GET /api/stream/:fileId permite pista en subcarpeta anidada incluso con caché fría', async () => {
+    driveService.clearCaches();
+    const res = await fetch(`${server.baseUrl}/api/stream/track_mp3_001`, {
+      headers: { Range: 'bytes=0-4' },
+    });
+    assert.equal(res.status, 206);
+    assert.equal(res.headers.get('content-range'), 'bytes 0-4/26');
+    assert.equal(await res.text(), 'ABCDE');
   });
 
   await t.test('GET /api/stream/:fileId con Range acotado retorna 206 Partial Content y reenvía Range a Drive', async () => {

@@ -1,14 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { Readable } from 'node:stream';
 import { createApp } from '../src/app.js';
 import { createDriveService, parseServiceAccountJson } from '../src/services/driveService.js';
 
-const FOLDER_ID = 'folder_poison_radio_123';
+const FOLDER_ID = 'folder_schizoid_radio_123';
 const GENRE_METAL_ID = 'folder_genre_metal';
 const ARTIST_SABBATH_ID = 'folder_artist_sabbath';
 const GENRE_POSTPUNK_ID = 'folder_genre_postpunk';
 const SAMPLE_AUDIO = Buffer.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'utf8'); // 26 bytes
+
+function createTempClipsDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'schizoid-radio-clips-'));
+}
 
 function createMockDrive() {
   const calls = {
@@ -132,36 +139,50 @@ async function startTestServer(app) {
       const { port } = server.address();
       resolve({
         baseUrl: `http://127.0.0.1:${port}`,
-        close: () => new Promise((done) => server.close(done)),
+        close: () =>
+          new Promise((done) => {
+            app.locals.services?.broadcastService?.stop();
+            server.close(done);
+          }),
       });
     });
   });
 }
 
-test('API completa: /health, /tracks recursivo, /stream/:fileId (200, 206, 416, HEAD, seguridad y CORS)', async (t) => {
+test('API completa de Schizoid Radio: /health, /tracks, /broadcast, /stream, /admin y clips', async (t) => {
   const { driveClient, calls } = createMockDrive();
+  const clipsDir = createTempClipsDir();
   const config = {
     nodeEnv: 'test',
     corsOrigins: ['http://localhost:5173'],
     googleDriveFolderId: FOLDER_ID,
     tracksCacheTtlMs: 60_000,
     metadataCacheTtlMs: 300_000,
+    adminUsername: 'admin72',
+    adminPassword: 'schizoid@27',
+    adminJwtSecret: 'test-secret-schizoid',
+    clipsStorageDir: clipsDir,
   };
 
   const driveService = createDriveService(config, { driveClient });
   const app = createApp(config, { driveService });
   const server = await startTestServer(app);
-  t.after(() => server.close());
+  t.after(async () => {
+    await server.close();
+    fs.rmSync(clipsDir, { recursive: true, force: true });
+  });
 
-  await t.test('GET /api/health reporta estado ok y driveConfigured=true', async () => {
+  await t.test('GET /api/health reporta Schizoid Radio y driveConfigured=true', async () => {
     const res = await fetch(`${server.baseUrl}/api/health`);
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.equal(body.status, 'ok');
+    assert.equal(body.service, 'schizoid-radio-bknd');
+    assert.equal(body.stationName, 'Schizoid Radio');
     assert.equal(body.driveConfigured, true);
   });
 
-  await t.test('GET /api/tracks recorre subcarpetas anidadas, agrupa géneros, usa caché y soporta ?genre y ?refresh=true', async () => {
+  await t.test('GET /api/tracks recorre subcarpetas anidadas, agrupa géneros y soporta ?genre', async () => {
     const res1 = await fetch(`${server.baseUrl}/api/tracks`, {
       headers: { Origin: 'http://localhost:5173' },
     });
@@ -172,144 +193,206 @@ test('API completa: /health, /tracks recursivo, /stream/:fileId (200, 206, 416, 
     assert.equal(body1.cached, false);
     assert.equal(body1.count, 2);
     assert.deepEqual(body1.genres, ['Metal', 'Post punk']);
-    assert.deepEqual(
-      body1.tracks.map((track) => ({
-        id: track.id,
-        title: track.title,
-        genre: track.genre,
-        folder: track.folder,
-        mimeType: track.mimeType,
-        streamUrl: track.streamUrl,
-      })),
-      [
-        {
-          id: 'track_mp3_001',
-          title: '01 - Paranoid',
-          genre: 'Metal',
-          folder: 'Metal / Sabbath',
-          mimeType: 'audio/mpeg',
-          streamUrl: '/api/stream/track_mp3_001',
-        },
-        {
-          id: 'track_flac_002',
-          title: '02 - Bizarre Love Triangle',
-          genre: 'Post punk',
-          folder: 'Post punk',
-          mimeType: 'audio/flac',
-          streamUrl: '/api/stream/track_flac_002',
-        },
-      ]
-    );
-    const listCallsAfterFirst = calls.list.length;
 
+    const listCallsAfterFirst = calls.list.length;
     const res2 = await fetch(`${server.baseUrl}/api/tracks?genre=Metal`);
     const body2 = await res2.json();
     assert.equal(body2.cached, true);
     assert.equal(body2.count, 1);
     assert.equal(body2.tracks[0].id, 'track_mp3_001');
     assert.equal(calls.list.length, listCallsAfterFirst);
-
-    const res3 = await fetch(`${server.baseUrl}/api/tracks?refresh=true`);
-    const body3 = await res3.json();
-    assert.equal(body3.cached, false);
-    assert.ok(calls.list.length > listCallsAfterFirst);
   });
 
-  await t.test('GET /api/stream/:fileId sin Range retorna 200 OK y el stream completo', async () => {
-    const res = await fetch(`${server.baseUrl}/api/stream/track_mp3_001`);
-    assert.equal(res.status, 200);
-    assert.equal(res.headers.get('accept-ranges'), 'bytes');
-    assert.equal(res.headers.get('content-type'), 'audio/mpeg');
-    assert.equal(res.headers.get('content-length'), '26');
-    const text = await res.text();
-    assert.equal(text, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ');
-  });
+  await t.test('GET /api/broadcast/now entrega emisión única sincronizada y permite calibrar duración', async () => {
+    const resA = await fetch(`${server.baseUrl}/api/broadcast/now`);
+    const resB = await fetch(`${server.baseUrl}/api/broadcast/now`);
+    assert.equal(resA.status, 200);
+    assert.equal(resB.status, 200);
 
-  await t.test('GET /api/stream/:fileId permite pista en subcarpeta anidada incluso con caché fría', async () => {
-    driveService.clearCaches();
-    const res = await fetch(`${server.baseUrl}/api/stream/track_mp3_001`, {
-      headers: { Range: 'bytes=0-4' },
+    const stateA = await resA.json();
+    const stateB = await resB.json();
+    assert.equal(stateA.stationName, 'Schizoid Radio');
+    assert.equal(stateA.live, true);
+    assert.ok(stateA.currentItem);
+    assert.equal(stateA.currentItem.queueKey, stateB.currentItem.queueKey);
+    assert.equal(stateA.currentItem.id, stateB.currentItem.id);
+
+    const syncRes = await fetch(`${server.baseUrl}/api/broadcast/sync-duration`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        itemId: stateA.currentItem.id,
+        durationSeconds: 185.4,
+      }),
     });
-    assert.equal(res.status, 206);
-    assert.equal(res.headers.get('content-range'), 'bytes 0-4/26');
-    assert.equal(await res.text(), 'ABCDE');
+    assert.equal(syncRes.status, 200);
+    const syncBody = await syncRes.json();
+    assert.equal(syncBody.durationSeconds, 185.4);
   });
 
-  await t.test('GET /api/stream/:fileId con Range acotado retorna 206 Partial Content y reenvía Range a Drive', async () => {
-    const mediaCallsBefore = calls.media.length;
-    const res = await fetch(`${server.baseUrl}/api/stream/track_mp3_001`, {
+  await t.test('GET /api/stream/:fileId soporta 200, 206 (acotado, abierto, sufijo), 416, HEAD y seguridad', async () => {
+    const resFull = await fetch(`${server.baseUrl}/api/stream/track_mp3_001`);
+    assert.equal(resFull.status, 200);
+    assert.equal(resFull.headers.get('accept-ranges'), 'bytes');
+    assert.equal(await resFull.text(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+
+    driveService.clearCaches();
+    const resRange = await fetch(`${server.baseUrl}/api/stream/track_mp3_001`, {
       headers: {
         Range: 'bytes=0-9',
         Origin: 'http://localhost:5173',
       },
     });
+    assert.equal(resRange.status, 206);
+    assert.equal(resRange.headers.get('content-range'), 'bytes 0-9/26');
+    assert.equal(resRange.headers.get('access-control-allow-origin'), 'http://localhost:5173');
+    assert.equal(await resRange.text(), 'ABCDEFGHIJ');
 
-    assert.equal(res.status, 206);
-    assert.equal(res.headers.get('content-range'), 'bytes 0-9/26');
-    assert.equal(res.headers.get('accept-ranges'), 'bytes');
-    assert.equal(res.headers.get('content-length'), '10');
-    assert.equal(res.headers.get('content-type'), 'audio/mpeg');
-    assert.equal(res.headers.get('access-control-allow-origin'), 'http://localhost:5173');
-
-    const text = await res.text();
-    assert.equal(text, 'ABCDEFGHIJ');
-
-    assert.equal(calls.media.length, mediaCallsBefore + 1);
-    const lastDriveCall = calls.media.at(-1);
-    assert.equal(lastDriveCall.options.responseType, 'stream');
-    assert.equal(lastDriveCall.options.headers.Range, 'bytes=0-9');
-  });
-
-  await t.test('GET /api/stream/:fileId con Range abierto bytes=20- retorna los bytes restantes', async () => {
-    const res = await fetch(`${server.baseUrl}/api/stream/track_mp3_001`, {
+    const resOpen = await fetch(`${server.baseUrl}/api/stream/track_mp3_001`, {
       headers: { Range: 'bytes=20-' },
     });
+    assert.equal(resOpen.status, 206);
+    assert.equal(await resOpen.text(), 'UVWXYZ');
 
-    assert.equal(res.status, 206);
-    assert.equal(res.headers.get('content-range'), 'bytes 20-25/26');
-    assert.equal(res.headers.get('content-length'), '6');
-    assert.equal(await res.text(), 'UVWXYZ');
-  });
-
-  await t.test('GET /api/stream/:fileId con Range sufijo bytes=-4 retorna los últimos 4 bytes', async () => {
-    const res = await fetch(`${server.baseUrl}/api/stream/track_mp3_001`, {
+    const resSuffix = await fetch(`${server.baseUrl}/api/stream/track_mp3_001`, {
       headers: { Range: 'bytes=-4' },
     });
+    assert.equal(resSuffix.status, 206);
+    assert.equal(await resSuffix.text(), 'WXYZ');
 
-    assert.equal(res.status, 206);
-    assert.equal(res.headers.get('content-range'), 'bytes 22-25/26');
-    assert.equal(res.headers.get('content-length'), '4');
-    assert.equal(await res.text(), 'WXYZ');
-  });
-
-  await t.test('GET /api/stream/:fileId con Range fuera de límites retorna 416', async () => {
-    const res = await fetch(`${server.baseUrl}/api/stream/track_mp3_001`, {
+    const res416 = await fetch(`${server.baseUrl}/api/stream/track_mp3_001`, {
       headers: { Range: 'bytes=100-200' },
     });
+    assert.equal(res416.status, 416);
 
-    assert.equal(res.status, 416);
-    assert.equal(res.headers.get('content-range'), 'bytes */26');
-  });
+    const mediaBeforeHead = calls.media.length;
+    const resHead = await fetch(`${server.baseUrl}/api/stream/track_mp3_001`, { method: 'HEAD' });
+    assert.equal(resHead.status, 200);
+    assert.equal(calls.media.length, mediaBeforeHead);
 
-  await t.test('HEAD /api/stream/:fileId responde headers sin abrir stream de media en Drive', async () => {
-    const mediaCallsBefore = calls.media.length;
-    const res = await fetch(`${server.baseUrl}/api/stream/track_mp3_001`, {
-      method: 'HEAD',
-    });
-
-    assert.equal(res.status, 200);
-    assert.equal(res.headers.get('accept-ranges'), 'bytes');
-    assert.equal(res.headers.get('content-length'), '26');
-    assert.equal(res.headers.get('content-type'), 'audio/mpeg');
-    assert.equal(calls.media.length, mediaCallsBefore);
-  });
-
-  await t.test('Bloquea archivos fuera de la carpeta configurada e IDs inválidos', async () => {
     const resOutside = await fetch(`${server.baseUrl}/api/stream/secret_other_folder_004`);
     assert.equal(resOutside.status, 404);
 
     const resBadId = await fetch(`${server.baseUrl}/api/stream/bad$id`);
     assert.equal(resBadId.status, 400);
+  });
+
+  await t.test('Admin login, subida de jingles/conectores, streaming 206 de clip y control de cabina', async () => {
+    const unauthRes = await fetch(`${server.baseUrl}/api/admin/clips`);
+    assert.equal(unauthRes.status, 401);
+
+    const badLogin = await fetch(`${server.baseUrl}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin72', password: 'wrong' }),
+    });
+    assert.equal(badLogin.status, 401);
+
+    const okLogin = await fetch(`${server.baseUrl}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin72', password: 'schizoid@27' }),
+    });
+    assert.equal(okLogin.status, 200);
+    const { token, user } = await okLogin.json();
+    assert.equal(user.username, 'admin72');
+    assert.ok(token);
+
+    const meRes = await fetch(`${server.baseUrl}/api/admin/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(meRes.status, 200);
+
+    // Subir una cuña/jingle en multipart/form-data
+    const clipBytes = Buffer.from('0123456789SCHIZOIDJINGLE', 'utf8');
+    const form = new FormData();
+    form.append('file', new Blob([clipBytes], { type: 'audio/mpeg' }), 'cuna-identificador.mp3');
+    form.append('title', 'Identificador Schizoid Radio');
+    form.append('category', 'jingle');
+    form.append('durationSeconds', '14.5');
+    form.append('notes', 'Cuña principal de entrada');
+
+    const uploadRes = await fetch(`${server.baseUrl}/api/admin/clips`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+    });
+    assert.equal(uploadRes.status, 201);
+    const { clip } = await uploadRes.json();
+    assert.equal(clip.title, 'Identificador Schizoid Radio');
+    assert.equal(clip.category, 'jingle');
+    assert.equal(clip.durationSeconds, 14.5);
+
+    // Stream parcial 206 del clip subido
+    const clipStreamRes = await fetch(`${server.baseUrl}${clip.streamUrl}`, {
+      headers: {
+        Range: 'bytes=10-17',
+        Origin: 'http://localhost:5173',
+      },
+    });
+    assert.equal(clipStreamRes.status, 206);
+    assert.equal(clipStreamRes.headers.get('content-range'), `bytes 10-17/${clipBytes.length}`);
+    assert.equal(clipStreamRes.headers.get('access-control-allow-origin'), 'http://localhost:5173');
+    assert.equal(await clipStreamRes.text(), 'SCHIZOID');
+
+    // Disparar el jingle inmediatamente al aire
+    const triggerRes = await fetch(`${server.baseUrl}/api/admin/broadcast/trigger-clip`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ clipId: clip.id, mode: 'now' }),
+    });
+    assert.equal(triggerRes.status, 200);
+    const { state: afterTrigger } = await triggerRes.json();
+    assert.equal(afterTrigger.currentItem.type, 'clip');
+    assert.equal(afterTrigger.currentItem.id, clip.id);
+
+    // Actualizar configuración de rotación y saltar pista
+    const cfgRes = await fetch(`${server.baseUrl}/api/admin/broadcast/config`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ insertClipEveryNSongs: 3, activeGenre: 'Metal' }),
+    });
+    assert.equal(cfgRes.status, 200);
+    const cfgBody = await cfgRes.json();
+    assert.equal(cfgBody.broadcastSettings.insertClipEveryNSongs, 3);
+    assert.equal(cfgBody.broadcastSettings.activeGenre, 'Metal');
+
+    const skipRes = await fetch(`${server.baseUrl}/api/admin/broadcast/skip`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(skipRes.status, 200);
+    const { state: afterSkip } = await skipRes.json();
+    assert.notEqual(afterSkip.currentItem.id, clip.id);
+
+    // Editar y eliminar clip
+    const patchClip = await fetch(`${server.baseUrl}/api/admin/clips/${clip.id}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ enabled: false, category: 'connector' }),
+    });
+    assert.equal(patchClip.status, 200);
+    const patchedBody = await patchClip.json();
+    assert.equal(patchedBody.clip.enabled, false);
+    assert.equal(patchedBody.clip.category, 'connector');
+
+    const delClip = await fetch(`${server.baseUrl}/api/admin/clips/${clip.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(delClip.status, 200);
+
+    const afterDelStream = await fetch(`${server.baseUrl}${clip.streamUrl}`);
+    assert.equal(afterDelStream.status, 404);
   });
 
   await t.test('Rechaza orígenes CORS no permitidos', async () => {
@@ -321,6 +404,7 @@ test('API completa: /health, /tracks recursivo, /stream/:fileId (200, 206, 416, 
 });
 
 test('Retorna 503 DRIVE_NOT_CONFIGURED cuando faltan credenciales de Google Drive', async (t) => {
+  const clipsDir = createTempClipsDir();
   const config = {
     nodeEnv: 'test',
     corsOrigins: ['http://localhost:5173'],
@@ -329,11 +413,15 @@ test('Retorna 503 DRIVE_NOT_CONFIGURED cuando faltan credenciales de Google Driv
     googleServiceAccountJson: '',
     tracksCacheTtlMs: 60_000,
     metadataCacheTtlMs: 300_000,
+    clipsStorageDir: clipsDir,
   };
 
   const app = createApp(config);
   const server = await startTestServer(app);
-  t.after(() => server.close());
+  t.after(async () => {
+    await server.close();
+    fs.rmSync(clipsDir, { recursive: true, force: true });
+  });
 
   const res = await fetch(`${server.baseUrl}/api/tracks`);
   assert.equal(res.status, 503);

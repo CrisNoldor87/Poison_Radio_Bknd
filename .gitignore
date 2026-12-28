@@ -11,6 +11,9 @@ credentials/
 *service-account*.json
 *.pem
 
+# Grabaciones subidas en local (jingles, conectores, publicidades)
+storage/
+
 # Logs y temporales
 npm-debug.log*
 .DS_Store

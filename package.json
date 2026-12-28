@@ -1,7 +1,7 @@
 {
-  "name": "poison-radio-bknd",
-  "version": "1.0.0",
-  "description": "Backend proxy de streaming en Node.js + Express para Poison Radio usando Google Drive API v3",
+  "name": "schizoid-radio-bknd",
+  "version": "2.0.0",
+  "description": "Backend de emisión sincronizada, proxy de streaming Google Drive API v3 y gestión de cuñas para Schizoid Radio",
   "type": "module",
   "main": "src/server.js",
   "scripts": {
@@ -14,7 +14,8 @@
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "googleapis": "^144.0.0",
-    "morgan": "^1.10.0"
+    "morgan": "^1.10.0",
+    "multer": "^2.0.2"
   },
   "engines": {
     "node": ">=20.0.0"

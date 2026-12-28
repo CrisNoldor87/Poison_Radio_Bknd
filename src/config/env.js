@@ -23,22 +23,30 @@ function parsePositiveInt(value, fallback) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function resolveProjectPath(rawPath, fallbackRelative = '') {
+  const value = rawPath?.trim() || fallbackRelative;
+  if (!value) {
+    return '';
+  }
+  return path.isAbsolute(value) ? value : path.resolve(PROJECT_ROOT, value);
+}
+
 export function loadConfig(env = process.env) {
-  const keyFileRaw = env.GOOGLE_SERVICE_ACCOUNT_KEY_FILE?.trim() || '';
-  const keyFilePath = keyFileRaw
-    ? path.isAbsolute(keyFileRaw)
-      ? keyFileRaw
-      : path.resolve(PROJECT_ROOT, keyFileRaw)
-    : '';
+  const adminUsername = env.ADMIN_USERNAME?.trim() || 'admin72';
+  const adminPassword = env.ADMIN_PASSWORD?.trim() || 'schizoid@27';
 
   return {
     nodeEnv: env.NODE_ENV || 'development',
     port: parsePositiveInt(env.PORT, 3001),
     corsOrigins: parseOrigins(env.CORS_ORIGIN),
     googleDriveFolderId: env.GOOGLE_DRIVE_FOLDER_ID?.trim() || '',
-    googleServiceAccountKeyFile: keyFilePath,
+    googleServiceAccountKeyFile: resolveProjectPath(env.GOOGLE_SERVICE_ACCOUNT_KEY_FILE),
     googleServiceAccountJson: env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim() || '',
-    tracksCacheTtlMs: parsePositiveInt(env.TRACKS_CACHE_TTL_SECONDS, 60) * 1000,
-    metadataCacheTtlMs: parsePositiveInt(env.METADATA_CACHE_TTL_SECONDS, 300) * 1000,
+    tracksCacheTtlMs: parsePositiveInt(env.TRACKS_CACHE_TTL_SECONDS, 600) * 1000,
+    metadataCacheTtlMs: parsePositiveInt(env.METADATA_CACHE_TTL_SECONDS, 900) * 1000,
+    adminUsername,
+    adminPassword,
+    adminJwtSecret: env.ADMIN_JWT_SECRET?.trim() || '',
+    clipsStorageDir: resolveProjectPath(env.CLIPS_STORAGE_DIR, './storage/clips'),
   };
 }

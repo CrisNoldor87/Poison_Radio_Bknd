@@ -8,8 +8,10 @@ const app = createApp(config, { driveService });
 
 const server = app.listen(config.port, () => {
   const driveStatus = driveService.getConfigurationStatus();
-  console.log(`\n[Poison Radio Backend] Escuchando en http://localhost:${config.port}`);
+  console.log(`\n[Schizoid Radio Backend] Escuchando en http://localhost:${config.port}`);
   console.log(`[CORS] Orígenes permitidos: ${config.corsOrigins.join(', ')}`);
+  console.log(`[Admin] Usuario configurado: ${config.adminUsername}`);
+  console.log(`[Clips] Directorio de grabaciones: ${config.clipsStorageDir}`);
 
   if (driveStatus.configured) {
     console.log(`[Google Drive] Carpeta configurada: ${config.googleDriveFolderId}`);
@@ -23,7 +25,8 @@ const server = app.listen(config.port, () => {
 });
 
 function shutdown(signal) {
-  console.log(`\nRecibida señal ${signal}, cerrando servidor...`);
+  console.log(`\nRecibida señal ${signal}, cerrando servidor de Schizoid Radio...`);
+  app.locals.services?.broadcastService?.stop();
   server.close(() => {
     process.exit(0);
   });

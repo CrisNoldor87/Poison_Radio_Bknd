@@ -1,11 +1,17 @@
+import fs from 'node:fs';
 import { Router } from 'express';
 import { parseByteRange } from '../utils/rangeParser.js';
 import { DriveConfigError, TrackNotFoundError } from '../services/driveService.js';
+import { ClipNotFoundError } from '../services/clipsService.js';
 
 const FILE_ID_PATTERN = /^[a-zA-Z0-9_-]{5,128}$/;
 
-function mapUpstreamError(err) {
-  if (err instanceof DriveConfigError || err instanceof TrackNotFoundError) {
+export function mapUpstreamError(err) {
+  if (
+    err instanceof DriveConfigError ||
+    err instanceof TrackNotFoundError ||
+    err instanceof ClipNotFoundError
+  ) {
     return { status: err.statusCode, message: err.message };
   }
 
@@ -41,16 +47,19 @@ function mapUpstreamError(err) {
   };
 }
 
-export function createApiRouter(driveService) {
+export function createApiRouter({ driveService, clipsService, broadcastService }) {
   const router = Router();
 
   router.get('/health', (_req, res) => {
     const driveStatus = driveService.getConfigurationStatus();
+    const broadcastSummary = broadcastService.getStatusSummary();
     res.json({
       status: 'ok',
-      service: 'poison-radio-bknd',
+      service: 'schizoid-radio-bknd',
+      stationName: 'Schizoid Radio',
       driveConfigured: driveStatus.configured,
       missingConfig: driveStatus.missing,
+      broadcast: broadcastSummary,
       timestamp: new Date().toISOString(),
     });
   });
@@ -83,6 +92,117 @@ export function createApiRouter(driveService) {
     }
   });
 
+  // Emisión continua y sincronizada (única señal para todos los oyentes)
+  router.get('/broadcast/now', async (_req, res) => {
+    try {
+      const state = await broadcastService.getNowState();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(state);
+    } catch (err) {
+      const mapped = mapUpstreamError(err);
+      const body = { error: mapped.message };
+      if (err instanceof DriveConfigError) {
+        body.code = 'DRIVE_NOT_CONFIGURED';
+        body.missing = driveService.getConfigurationStatus().missing;
+      }
+      res.status(mapped.status).json(body);
+    }
+  });
+
+  router.get('/broadcast/events', (req, res) => {
+    broadcastService.registerSseClient(req, res);
+  });
+
+  router.post('/broadcast/sync-duration', (req, res) => {
+    const { itemId, durationSeconds } = req.body || {};
+    const state = broadcastService.reportDuration({
+      itemId: typeof itemId === 'string' ? itemId.trim() : '',
+      durationSeconds: Number(durationSeconds),
+    });
+    res.json({
+      ok: true,
+      serverTimeMs: state.serverTimeMs,
+      endsAtMs: state.endsAtMs,
+      durationSeconds: state.currentItem?.durationSeconds || null,
+    });
+  });
+
+  // Stream de grabaciones locales subidas por el administrador (jingles, conectores, publicidades)
+  router.head('/clips/:clipId/stream', (req, res) => {
+    const { clipId } = req.params;
+    if (!FILE_ID_PATTERN.test(clipId)) {
+      return res.status(400).end();
+    }
+    try {
+      const { clip } = clipsService.getClipWithPath(clipId);
+      res.setHeader('Content-Type', clip.mimeType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      if (clip.size > 0) {
+        res.setHeader('Content-Length', String(clip.size));
+      }
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      return res.status(200).end();
+    } catch (err) {
+      const mapped = mapUpstreamError(err);
+      return res.status(mapped.status).end();
+    }
+  });
+
+  router.get('/clips/:clipId/stream', (req, res) => {
+    const { clipId } = req.params;
+    if (!FILE_ID_PATTERN.test(clipId)) {
+      return res.status(400).json({ error: 'Identificador de grabación inválido.' });
+    }
+
+    try {
+      const { clip, filePath } = clipsService.getClipWithPath(clipId);
+      const stat = fs.statSync(filePath);
+      const totalSize = stat.size;
+      const incomingRange = req.headers.range;
+
+      if (incomingRange) {
+        const parsedRange = parseByteRange(incomingRange, totalSize);
+        if (!parsedRange || !parsedRange.valid) {
+          if (totalSize > 0) {
+            res.setHeader('Content-Range', `bytes */${totalSize}`);
+          }
+          return res.status(416).json({
+            error: parsedRange?.reason || 'Rango de bytes no satisfacible.',
+          });
+        }
+
+        const { start, end } = parsedRange;
+        const chunkLength = end - start + 1;
+        res.status(206);
+        res.setHeader('Content-Type', clip.mimeType);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Length', String(chunkLength));
+        res.setHeader('Cache-Control', 'private, max-age=300');
+
+        const fileStream = fs.createReadStream(filePath, { start, end });
+        return pipeAudioStream(fileStream, req, res);
+      }
+
+      res.status(200);
+      res.setHeader('Content-Type', clip.mimeType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Length', String(totalSize));
+      res.setHeader('Cache-Control', 'private, max-age=300');
+
+      const fileStream = fs.createReadStream(filePath);
+      return pipeAudioStream(fileStream, req, res);
+    } catch (err) {
+      if (res.headersSent) {
+        res.destroy();
+        return undefined;
+      }
+      const mapped = mapUpstreamError(err);
+      return res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  // Proxy de streaming desde Google Drive API v3
   router.head('/stream/:fileId', async (req, res) => {
     const { fileId } = req.params;
     if (!FILE_ID_PATTERN.test(fileId)) {
@@ -115,7 +235,6 @@ export function createApiRouter(driveService) {
       const totalSize = metadata.size;
       const incomingRange = req.headers.range;
 
-      // Si llega header Range, validamos y preparamos respuesta 206 Partial Content
       if (incomingRange) {
         const parsedRange = parseByteRange(incomingRange, totalSize);
 
@@ -141,10 +260,9 @@ export function createApiRouter(driveService) {
         res.setHeader('Content-Length', String(chunkLength));
         res.setHeader('Cache-Control', 'private, max-age=300');
 
-        return pipeDriveStream(stream, req, res);
+        return pipeAudioStream(stream, req, res);
       }
 
-      // Sin header Range: transmitimos el archivo completo con 200 OK y Accept-Ranges
       const { stream } = await driveService.getTrackStream(fileId);
 
       res.status(200);
@@ -155,7 +273,7 @@ export function createApiRouter(driveService) {
       }
       res.setHeader('Cache-Control', 'private, max-age=300');
 
-      return pipeDriveStream(stream, req, res);
+      return pipeAudioStream(stream, req, res);
     } catch (err) {
       if (res.headersSent) {
         res.destroy();
@@ -169,7 +287,7 @@ export function createApiRouter(driveService) {
   return router;
 }
 
-function pipeDriveStream(stream, req, res) {
+function pipeAudioStream(stream, req, res) {
   const destroyUpstream = () => {
     if (stream && !stream.destroyed) {
       stream.destroy();

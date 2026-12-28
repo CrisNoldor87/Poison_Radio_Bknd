@@ -1,0 +1,529 @@
+import crypto from 'node:crypto';
+import { CLIP_CATEGORY_LABELS, estimateAudioDurationSeconds } from './clipsService.js';
+
+const MAX_HISTORY_ITEMS = 15;
+const SSE_HEARTBEAT_MS = 25_000;
+
+function shuffleArray(items) {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+export function createBroadcastService({ driveService, clipsService, now = () => Date.now() }) {
+  let allTracks = [];
+  let availableGenres = [];
+  let trackQueue = [];
+  let trackCursor = 0;
+
+  let currentItem = null;
+  let nextItem = null;
+  let history = [];
+  let forcedNextQueue = [];
+  let songsSinceLastClip = 0;
+  let clipRoundRobinIndex = 0;
+
+  const knownDurations = new Map();
+  const sseClients = new Set();
+
+  let initPromise = null;
+  let advanceTimer = null;
+  let heartbeatTimer = null;
+
+  function buildTrackItem(track) {
+    const confirmedDuration = knownDurations.get(track.id);
+    const durationSeconds =
+      confirmedDuration || estimateAudioDurationSeconds(track.size, track.mimeType, false);
+
+    return {
+      queueKey: crypto.randomBytes(6).toString('hex'),
+      type: 'track',
+      id: track.id,
+      title: track.title,
+      name: track.name,
+      genre: track.genre || 'General',
+      folder: track.folder || 'General',
+      category: 'music',
+      categoryLabel: 'Música',
+      mimeType: track.mimeType,
+      size: track.size,
+      streamUrl: track.streamUrl,
+      durationSeconds,
+      durationConfirmed: Boolean(confirmedDuration),
+    };
+  }
+
+  function buildClipItem(clip) {
+    const confirmedDuration = knownDurations.get(clip.id) || clip.durationSeconds;
+    const durationSeconds =
+      confirmedDuration || estimateAudioDurationSeconds(clip.size, clip.mimeType, true);
+
+    return {
+      queueKey: crypto.randomBytes(6).toString('hex'),
+      type: 'clip',
+      id: clip.id,
+      title: clip.title,
+      name: clip.originalName || clip.fileName,
+      genre: CLIP_CATEGORY_LABELS[clip.category] || 'Emisora',
+      folder: 'Schizoid Studio',
+      category: clip.category,
+      categoryLabel: CLIP_CATEGORY_LABELS[clip.category] || clip.category,
+      mimeType: clip.mimeType,
+      size: clip.size,
+      streamUrl: clip.streamUrl,
+      durationSeconds,
+      durationConfirmed: Boolean(clip.durationSeconds),
+    };
+  }
+
+  function getActiveTrackPool() {
+    const settings = clipsService.getBroadcastSettings();
+    if (settings.activeGenre && settings.activeGenre !== 'ALL') {
+      const filtered = allTracks.filter((track) => track.genre === settings.activeGenre);
+      if (filtered.length > 0) {
+        return filtered;
+      }
+    }
+    return allTracks;
+  }
+
+  function rebuildTrackQueue() {
+    const pool = getActiveTrackPool();
+    trackQueue = shuffleArray(pool);
+    trackCursor = 0;
+  }
+
+  function pickNextTrackItem() {
+    if (allTracks.length === 0) {
+      return null;
+    }
+    if (trackQueue.length === 0 || trackCursor >= trackQueue.length) {
+      rebuildTrackQueue();
+    }
+    const track = trackQueue[trackCursor];
+    trackCursor += 1;
+    return track ? buildTrackItem(track) : null;
+  }
+
+  function pickRotatingClipItem() {
+    const settings = clipsService.getBroadcastSettings();
+    if (settings.insertClipEveryNSongs <= 0) {
+      return null;
+    }
+
+    const enabledClips = clipsService
+      .listClips()
+      .filter((clip) => clip.enabled && settings.enabledCategories.includes(clip.category));
+
+    if (enabledClips.length === 0) {
+      return null;
+    }
+
+    const clip = enabledClips[clipRoundRobinIndex % enabledClips.length];
+    clipRoundRobinIndex = (clipRoundRobinIndex + 1) % enabledClips.length;
+    return buildClipItem(clip);
+  }
+
+  function pickNextScheduledItem({ allowClip = true } = {}) {
+    if (forcedNextQueue.length > 0) {
+      const forcedClipId = forcedNextQueue.shift();
+      try {
+        const { clip } = clipsService.getClipWithPath(forcedClipId);
+        songsSinceLastClip = 0;
+        return buildClipItem(clip);
+      } catch {
+        // Si el clip fue eliminado antes de sonar, continuamos con la rotación normal
+      }
+    }
+
+    const settings = clipsService.getBroadcastSettings();
+    if (
+      allowClip &&
+      settings.insertClipEveryNSongs > 0 &&
+      songsSinceLastClip >= settings.insertClipEveryNSongs
+    ) {
+      const clipItem = pickRotatingClipItem();
+      if (clipItem) {
+        songsSinceLastClip = 0;
+        return clipItem;
+      }
+    }
+
+    const nextTrack = pickNextTrackItem();
+    if (nextTrack) {
+      songsSinceLastClip += 1;
+      return nextTrack;
+    }
+
+    // Fallback: si aún no hay canciones en Drive pero sí grabaciones activas
+    const anyClip = clipsService.listClips().find((clip) => clip.enabled);
+    return anyClip ? buildClipItem(anyClip) : null;
+  }
+
+  function pushToHistory(item) {
+    if (!item) {
+      return;
+    }
+    history.unshift({
+      queueKey: item.queueKey,
+      id: item.id,
+      type: item.type,
+      title: item.title,
+      genre: item.genre,
+      folder: item.folder,
+      category: item.category,
+      categoryLabel: item.categoryLabel,
+      playedAtMs: now(),
+    });
+    if (history.length > MAX_HISTORY_ITEMS) {
+      history = history.slice(0, MAX_HISTORY_ITEMS);
+    }
+  }
+
+  function scheduleNextAdvance() {
+    if (advanceTimer) {
+      clearTimeout(advanceTimer);
+      advanceTimer = null;
+    }
+    if (!currentItem) {
+      return;
+    }
+
+    const endsAtMs = currentItem.startedAtMs + currentItem.durationSeconds * 1000;
+    const delayMs = Math.max(250, endsAtMs - now());
+    advanceTimer = setTimeout(() => {
+      advanceBroadcast();
+    }, delayMs);
+    advanceTimer.unref?.();
+  }
+
+  function serializeState() {
+    const serverTimeMs = now();
+    const settings = clipsService.getBroadcastSettings();
+
+    if (!currentItem) {
+      return {
+        stationName: 'Schizoid Radio',
+        live: false,
+        serverTimeMs,
+        offsetSeconds: 0,
+        remainingSeconds: 0,
+        currentItem: null,
+        nextItem: null,
+        history,
+        listenersCount: sseClients.size,
+        totalTracks: allTracks.length,
+        genres: availableGenres,
+        broadcastSettings: settings,
+      };
+    }
+
+    const elapsedSeconds = Math.max(0, (serverTimeMs - currentItem.startedAtMs) / 1000);
+    const offsetSeconds = Math.min(elapsedSeconds, Math.max(0, currentItem.durationSeconds - 0.5));
+    const remainingSeconds = Math.max(0, currentItem.durationSeconds - elapsedSeconds);
+
+    return {
+      stationName: 'Schizoid Radio',
+      live: true,
+      serverTimeMs,
+      startedAtMs: currentItem.startedAtMs,
+      endsAtMs: currentItem.startedAtMs + currentItem.durationSeconds * 1000,
+      offsetSeconds: Math.round(offsetSeconds * 100) / 100,
+      remainingSeconds: Math.round(remainingSeconds * 100) / 100,
+      currentItem,
+      nextItem,
+      history,
+      listenersCount: sseClients.size,
+      totalTracks: allTracks.length,
+      genres: availableGenres,
+      broadcastSettings: settings,
+    };
+  }
+
+  function broadcastEvent(eventName, payload) {
+    if (sseClients.size === 0) {
+      return;
+    }
+    const serialized = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(serialized);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }
+
+  function advanceBroadcast() {
+    if (currentItem) {
+      pushToHistory(currentItem);
+    }
+
+    const upcoming = nextItem || pickNextScheduledItem({ allowClip: true });
+    if (!upcoming) {
+      currentItem = null;
+      nextItem = null;
+      scheduleNextAdvance();
+      broadcastEvent('broadcast_update', serializeState());
+      return;
+    }
+
+    currentItem = {
+      ...upcoming,
+      startedAtMs: now(),
+    };
+    nextItem = pickNextScheduledItem({ allowClip: currentItem.type === 'track' });
+    scheduleNextAdvance();
+    broadcastEvent('broadcast_update', serializeState());
+  }
+
+  function catchUpIfNeeded() {
+    let guard = 0;
+    while (
+      currentItem &&
+      now() >= currentItem.startedAtMs + currentItem.durationSeconds * 1000 &&
+      guard < 5
+    ) {
+      advanceBroadcast();
+      guard += 1;
+    }
+  }
+
+  async function loadTracksIntoEngine({ forceRefresh = false } = {}) {
+    const result = await driveService.listTracks({ forceRefresh });
+    allTracks = result.tracks || [];
+    availableGenres = result.genres || [];
+    rebuildTrackQueue();
+  }
+
+  async function ensureInitialized() {
+    if (currentItem) {
+      catchUpIfNeeded();
+      return;
+    }
+
+    if (!initPromise) {
+      initPromise = (async () => {
+        try {
+          await loadTracksIntoEngine({ forceRefresh: false });
+        } catch (err) {
+          // Si Drive no está configurado, permitimos emitir solo si existen grabaciones activas;
+          // de lo contrario propagamos el error original para mostrar el diagnóstico correcto.
+          const activeClips = clipsService.listClips().filter((c) => c.enabled);
+          if (activeClips.length === 0) {
+            throw err;
+          }
+        }
+
+        const first = pickNextScheduledItem({ allowClip: false });
+        if (first) {
+          currentItem = {
+            ...first,
+            startedAtMs: now(),
+          };
+          nextItem = pickNextScheduledItem({ allowClip: currentItem.type === 'track' });
+          scheduleNextAdvance();
+        }
+      })().finally(() => {
+        initPromise = null;
+      });
+    }
+
+    await initPromise;
+  }
+
+  async function getNowState() {
+    await ensureInitialized();
+    catchUpIfNeeded();
+    return serializeState();
+  }
+
+  function reportDuration({ itemId, durationSeconds }) {
+    if (!itemId || !Number.isFinite(durationSeconds)) {
+      return serializeState();
+    }
+    const clamped = Math.round(durationSeconds * 10) / 10;
+    if (clamped < 1 || clamped > 7200) {
+      return serializeState();
+    }
+
+    knownDurations.set(itemId, clamped);
+
+    if (currentItem && currentItem.id === itemId) {
+      const changed = Math.abs(currentItem.durationSeconds - clamped) >= 1 || !currentItem.durationConfirmed;
+      currentItem.durationSeconds = clamped;
+      currentItem.durationConfirmed = true;
+
+      if (now() >= currentItem.startedAtMs + currentItem.durationSeconds * 1000) {
+        advanceBroadcast();
+      } else if (changed) {
+        scheduleNextAdvance();
+        broadcastEvent('broadcast_update', serializeState());
+      }
+    } else if (nextItem && nextItem.id === itemId) {
+      nextItem.durationSeconds = clamped;
+      nextItem.durationConfirmed = true;
+    }
+
+    return serializeState();
+  }
+
+  async function skipCurrent() {
+    await ensureInitialized();
+    advanceBroadcast();
+    return serializeState();
+  }
+
+  async function triggerClip(clipId, mode = 'next') {
+    await ensureInitialized();
+    const { clip } = clipsService.getClipWithPath(clipId);
+    const clipItem = buildClipItem(clip);
+
+    if (mode === 'now') {
+      if (currentItem) {
+        pushToHistory(currentItem);
+      }
+      const upcomingTrack =
+        nextItem && nextItem.type === 'track' ? nextItem : pickNextTrackItem();
+      currentItem = {
+        ...clipItem,
+        startedAtMs: now(),
+      };
+      nextItem = upcomingTrack;
+      songsSinceLastClip = 0;
+      scheduleNextAdvance();
+      broadcastEvent('broadcast_update', serializeState());
+      return serializeState();
+    }
+
+    // Modo 'next': reemplaza o antepone la siguiente pieza con la cuña seleccionada
+    if (nextItem && nextItem.type === 'clip' && nextItem.id !== clip.id) {
+      forcedNextQueue.unshift(nextItem.id);
+    }
+    nextItem = clipItem;
+    broadcastEvent('broadcast_update', serializeState());
+    return serializeState();
+  }
+
+  async function updateConfig(patch) {
+    const previous = clipsService.getBroadcastSettings();
+    const updated = clipsService.updateBroadcastSettings(patch);
+
+    if (previous.activeGenre !== updated.activeGenre && allTracks.length > 0) {
+      rebuildTrackQueue();
+      if (currentItem) {
+        nextItem = pickNextScheduledItem({ allowClip: currentItem.type === 'track' });
+      }
+    }
+
+    broadcastEvent('broadcast_update', serializeState());
+    return {
+      broadcastSettings: updated,
+      state: serializeState(),
+    };
+  }
+
+  async function refreshLibrary() {
+    await loadTracksIntoEngine({ forceRefresh: true });
+    if (!currentItem) {
+      const first = pickNextScheduledItem({ allowClip: false });
+      if (first) {
+        currentItem = { ...first, startedAtMs: now() };
+        nextItem = pickNextScheduledItem({ allowClip: currentItem.type === 'track' });
+        scheduleNextAdvance();
+      }
+    } else {
+      nextItem = pickNextScheduledItem({ allowClip: currentItem.type === 'track' });
+    }
+
+    const state = serializeState();
+    broadcastEvent('broadcast_update', state);
+    return state;
+  }
+
+  function registerSseClient(req, res) {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    sseClients.add(res);
+
+    if (!heartbeatTimer) {
+      heartbeatTimer = setInterval(() => {
+        if (sseClients.size === 0) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = null;
+          return;
+        }
+        broadcastEvent('heartbeat', {
+          serverTimeMs: now(),
+          listenersCount: sseClients.size,
+        });
+      }, SSE_HEARTBEAT_MS);
+      heartbeatTimer.unref?.();
+    }
+
+    // Enviamos estado inmediato al oyente recién conectado y actualizamos contador
+    ensureInitialized()
+      .then(() => {
+        catchUpIfNeeded();
+        broadcastEvent('broadcast_update', serializeState());
+      })
+      .catch(() => {
+        try {
+          res.write(`event: broadcast_update\ndata: ${JSON.stringify(serializeState())}\n\n`);
+        } catch {
+          sseClients.delete(res);
+        }
+      });
+
+    req.on('close', () => {
+      sseClients.delete(res);
+      broadcastEvent('listeners', { listenersCount: sseClients.size });
+    });
+  }
+
+  function getStatusSummary() {
+    return {
+      live: Boolean(currentItem),
+      listenersCount: sseClients.size,
+      totalTracks: allTracks.length,
+    };
+  }
+
+  function stop() {
+    if (advanceTimer) {
+      clearTimeout(advanceTimer);
+      advanceTimer = null;
+    }
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    for (const res of sseClients) {
+      try {
+        res.end();
+      } catch {
+        // noop
+      }
+    }
+    sseClients.clear();
+  }
+
+  return {
+    getNowState,
+    reportDuration,
+    skipCurrent,
+    triggerClip,
+    updateConfig,
+    refreshLibrary,
+    registerSseClient,
+    getStatusSummary,
+    stop,
+  };
+}

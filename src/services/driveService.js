@@ -36,6 +36,9 @@ export class TrackNotFoundError extends Error {
 }
 
 export function resolveAudioMimeType(fileName = '', driveMimeType = '') {
+  if (driveMimeType === 'audio/x-m4a' || driveMimeType === 'audio/m4a') {
+    return 'audio/mp4';
+  }
   if (driveMimeType && driveMimeType.startsWith('audio/')) {
     return driveMimeType;
   }

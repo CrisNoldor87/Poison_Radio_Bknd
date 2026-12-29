@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { CLIP_CATEGORY_LABELS, estimateAudioDurationSeconds } from './clipsService.js';
+import { mergeEmbeddedTags } from '../utils/trackMetadata.js';
 
 const MAX_HISTORY_ITEMS = 15;
 const SSE_HEARTBEAT_MS = 25_000;
@@ -43,6 +44,13 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
       type: 'track',
       id: track.id,
       title: track.title,
+      artist: track.artist || 'Artista desconocido',
+      album: track.album || '',
+      year: track.year || null,
+      trackNumber: track.trackNumber || null,
+      format: track.format || '',
+      quality: track.quality || '',
+      metadataSource: track.metadataSource || 'filename',
       name: track.name,
       genre: track.genre || 'General',
       folder: track.folder || 'General',
@@ -66,6 +74,13 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
       type: 'clip',
       id: clip.id,
       title: clip.title,
+      artist: 'Schizoid Radio Studio',
+      album: CLIP_CATEGORY_LABELS[clip.category] || 'Cabina en Vivo',
+      year: null,
+      trackNumber: null,
+      format: '',
+      quality: '',
+      metadataSource: 'studio',
       name: clip.originalName || clip.fileName,
       genre: CLIP_CATEGORY_LABELS[clip.category] || 'Emisora',
       folder: 'Schizoid Studio',
@@ -77,6 +92,74 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
       durationSeconds,
       durationConfirmed: Boolean(clip.durationSeconds),
     };
+  }
+
+  async function enrichTrackItemMetadata(item, { broadcastOnUpdate = true } = {}) {
+    if (!item || item.type !== 'track' || typeof driveService.readEmbeddedTags !== 'function') {
+      return;
+    }
+
+    const embedded = await driveService.readEmbeddedTags(item.id, item.size);
+    if (!embedded) {
+      return;
+    }
+
+    const merged = mergeEmbeddedTags(item, embedded);
+    const changed =
+      merged.title !== item.title ||
+      merged.artist !== item.artist ||
+      merged.album !== item.album ||
+      merged.year !== item.year ||
+      merged.trackNumber !== item.trackNumber ||
+      merged.quality !== item.quality ||
+      merged.metadataSource !== item.metadataSource ||
+      (merged.durationSeconds && merged.durationSeconds !== item.durationSeconds);
+
+    if (!changed) {
+      return;
+    }
+
+    Object.assign(item, {
+      title: merged.title,
+      artist: merged.artist,
+      album: merged.album,
+      year: merged.year,
+      trackNumber: merged.trackNumber,
+      quality: merged.quality,
+      tagGenre: merged.tagGenre || '',
+      metadataSource: merged.metadataSource,
+    });
+
+    if (merged.durationSeconds && merged.durationSeconds >= 5 && merged.durationSeconds <= 7200) {
+      knownDurations.set(item.id, merged.durationSeconds);
+      item.durationSeconds = merged.durationSeconds;
+      item.durationConfirmed = true;
+      if (currentItem && currentItem.queueKey === item.queueKey) {
+        scheduleNextAdvance();
+      }
+    }
+
+    // Actualizamos también el objeto en allTracks para futuras rotaciones
+    const catalogTrack = allTracks.find((t) => t.id === item.id);
+    if (catalogTrack) {
+      Object.assign(catalogTrack, {
+        title: item.title,
+        artist: item.artist,
+        album: item.album,
+        year: item.year,
+        trackNumber: item.trackNumber,
+        quality: item.quality,
+        metadataSource: item.metadataSource,
+      });
+    }
+
+    if (
+      broadcastOnUpdate &&
+      ((currentItem && currentItem.queueKey === item.queueKey) ||
+        (nextItem && nextItem.queueKey === item.queueKey))
+    ) {
+      broadcastEvent('broadcast_update', serializeState());
+    }
   }
 
   function getActiveTrackPool() {
@@ -172,6 +255,9 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
       id: item.id,
       type: item.type,
       title: item.title,
+      artist: item.artist || '',
+      album: item.album || '',
+      year: item.year || null,
       genre: item.genre,
       folder: item.folder,
       category: item.category,
@@ -278,6 +364,10 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
     nextItem = pickNextScheduledItem({ allowClip: currentItem.type === 'track' });
     scheduleNextAdvance();
     broadcastEvent('broadcast_update', serializeState());
+
+    // Enriquecemos en segundo plano con etiquetas reales ID3/FLAC/M4A/OGG
+    enrichTrackItemMetadata(currentItem);
+    enrichTrackItemMetadata(nextItem);
   }
 
   function catchUpIfNeeded() {
@@ -325,6 +415,17 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
             startedAtMs: now(),
           };
           nextItem = pickNextScheduledItem({ allowClip: currentItem.type === 'track' });
+          // Esperamos brevemente (máx. 800 ms) para intentar entregar la primera pista ya con ID3/FLAC reales
+          let raceTimer = null;
+          await Promise.race([
+            enrichTrackItemMetadata(currentItem, { broadcastOnUpdate: false }),
+            new Promise((resolve) => {
+              raceTimer = setTimeout(resolve, 800);
+              raceTimer.unref?.();
+            }),
+          ]);
+          if (raceTimer) clearTimeout(raceTimer);
+          enrichTrackItemMetadata(nextItem);
           scheduleNextAdvance();
         }
       })().finally(() => {

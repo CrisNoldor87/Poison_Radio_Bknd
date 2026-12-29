@@ -1,11 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { google } from 'googleapis';
+import { buildBaselineTrackMetadata, mergeEmbeddedTags } from '../utils/trackMetadata.js';
+import { parseEmbeddedAudioTags } from '../utils/audioTagReader.js';
 
 const DRIVE_READONLY_SCOPES = ['https://www.googleapis.com/auth/drive.readonly'];
 const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';
 const PARENT_QUERY_BATCH_SIZE = 20;
 const MAX_FOLDER_DEPTH = 8;
+const TAG_PROBE_MAX_BYTES = 65_536; // 64 KB bastan para ID3v2 / FLAC / M4A / OGG
 
 const AUDIO_EXTENSION_MIME_MAP = {
   '.mp3': 'audio/mpeg',
@@ -130,6 +133,7 @@ export function createDriveService(config, options = {}) {
   let tracksCache = { tracks: null, genres: null, expiresAt: 0 };
   let allowedFolderIds = new Set(config.googleDriveFolderId ? [config.googleDriveFolderId] : []);
   const metadataCache = new Map();
+  const embeddedTagsCache = new Map();
 
   function getConfigurationStatus() {
     if (injectedDriveClient) {
@@ -272,6 +276,7 @@ export function createDriveService(config, options = {}) {
             discoveredAudio.push({
               file,
               parentId,
+              pathParts: [...parentMeta.pathParts],
               genre: parentMeta.genre,
               folder: parentMeta.pathParts.join(' / ') || 'General',
             });
@@ -291,14 +296,30 @@ export function createDriveService(config, options = {}) {
 
     allowedFolderIds = visitedFolderIds;
 
-    const tracks = discoveredAudio.map(({ file, parentId, genre, folder }) => {
+    const tracks = discoveredAudio.map(({ file, parentId, pathParts, genre, folder }) => {
       const mimeType = resolveAudioMimeType(file.name, file.mimeType);
       const size = Number.parseInt(file.size, 10);
+      const baseline = buildBaselineTrackMetadata({
+        fileName: file.name,
+        pathParts,
+        mimeType,
+      });
+      const cachedEmbedded = embeddedTagsCache.get(file.id);
+      const refined = cachedEmbedded ? mergeEmbeddedTags(baseline, cachedEmbedded) : baseline;
+
       const normalized = {
         id: file.id,
         name: file.name,
-        title: formatTrackTitle(file.name),
-        genre,
+        title: refined.title,
+        artist: refined.artist,
+        album: refined.album,
+        year: refined.year,
+        trackNumber: refined.trackNumber,
+        genre: genre || refined.genre,
+        tagGenre: refined.tagGenre || '',
+        format: refined.format,
+        quality: refined.quality,
+        metadataSource: refined.metadataSource,
         folder,
         mimeType,
         size: Number.isFinite(size) ? size : 0,
@@ -460,6 +481,65 @@ export function createDriveService(config, options = {}) {
     };
   }
 
+  async function collectStreamBuffer(stream, maxBytes) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+
+      const finish = () => {
+        if (stream && !stream.destroyed) {
+          stream.destroy();
+        }
+        resolve(Buffer.concat(chunks, Math.min(total, maxBytes)));
+      };
+
+      stream.on('data', (chunk) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        chunks.push(buf);
+        total += buf.length;
+        if (total >= maxBytes) {
+          finish();
+        }
+      });
+      stream.on('end', finish);
+      stream.on('error', reject);
+    });
+  }
+
+  async function readEmbeddedTags(fileId, fileSize = 0) {
+    if (!fileId) return null;
+    if (embeddedTagsCache.has(fileId)) {
+      return embeddedTagsCache.get(fileId);
+    }
+
+    try {
+      const probeEnd =
+        fileSize > 0 ? Math.min(TAG_PROBE_MAX_BYTES - 1, fileSize - 1) : TAG_PROBE_MAX_BYTES - 1;
+      if (probeEnd < 10) {
+        embeddedTagsCache.set(fileId, null);
+        return null;
+      }
+
+      const { stream } = await getTrackStream(fileId, `bytes=0-${probeEnd}`);
+      const headBuf = await collectStreamBuffer(stream, TAG_PROBE_MAX_BYTES);
+      let tags = parseEmbeddedAudioTags(headBuf);
+
+      // Si es MP3 sin cabecera ID3v2, revisamos los últimos 128 bytes buscando ID3v1
+      if (!tags && fileSize > 256) {
+        const tailStart = Math.max(0, fileSize - 128);
+        const tailEnd = fileSize - 1;
+        const tailRes = await getTrackStream(fileId, `bytes=${tailStart}-${tailEnd}`);
+        const tailBuf = await collectStreamBuffer(tailRes.stream, 128);
+        tags = parseEmbeddedAudioTags(headBuf, tailBuf);
+      }
+
+      embeddedTagsCache.set(fileId, tags || null);
+      return tags || null;
+    } catch {
+      return null;
+    }
+  }
+
   function clearCaches() {
     tracksCache = { tracks: null, genres: null, expiresAt: 0 };
     allowedFolderIds = new Set(config.googleDriveFolderId ? [config.googleDriveFolderId] : []);
@@ -471,6 +551,7 @@ export function createDriveService(config, options = {}) {
     listTracks,
     getTrackMetadata,
     getTrackStream,
+    readEmbeddedTags,
     clearCaches,
   };
 }

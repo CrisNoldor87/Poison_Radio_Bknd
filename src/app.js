@@ -32,10 +32,55 @@ export function createApp(config, options = {}) {
   const allowedOrigins = config.corsOrigins || ['http://localhost:5173'];
   const allowAllOrigins = allowedOrigins.includes('*');
 
-  app.use(
-    cors({
+  const isOriginAllowed = (origin) => {
+    if (!origin || allowAllOrigins) {
+      return true;
+    }
+    return allowedOrigins.some((allowed) => {
+      if (allowed === origin) {
+        return true;
+      }
+      // Permite patrones comodín como https://*.vercel.app si se configuran en CORS_ORIGIN
+      if (allowed.includes('*')) {
+        const regexStr = `^${allowed
+          .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+          .replace(/\*/g, '[^.]+')}$`;
+        return new RegExp(regexStr, 'i').test(origin);
+      }
+      return false;
+    });
+  };
+
+  // Los streams públicos de audio (/api/stream/* y /api/clips/*/stream) aceptan CORS
+  // para que <audio crossOrigin="anonymous"> y el ecualizador Web Audio funcionen sin bloqueos.
+  app.use((req, res, next) => {
+    const isPublicAudioStream =
+      (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') &&
+      (/^\/api\/stream\/[^/]+$/.test(req.path) || /^\/api\/clips\/[^/]+\/stream$/.test(req.path));
+
+    if (isPublicAudioStream) {
+      const origin = req.headers.origin;
+      if (origin && isOriginAllowed(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+      } else {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+      }
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Accept');
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'Content-Range, Accept-Ranges, Content-Length, Content-Type'
+      );
+      if (req.method === 'OPTIONS') {
+        return res.status(204).end();
+      }
+      return next();
+    }
+
+    return cors({
       origin(origin, callback) {
-        if (!origin || allowAllOrigins || allowedOrigins.includes(origin)) {
+        if (isOriginAllowed(origin)) {
           return callback(null, true);
         }
         return callback(new Error(`Origen no permitido por CORS: ${origin}`));
@@ -43,8 +88,8 @@ export function createApp(config, options = {}) {
       methods: ['GET', 'HEAD', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
       allowedHeaders: ['Range', 'Content-Type', 'Accept', 'Authorization'],
       exposedHeaders: ['Content-Range', 'Accept-Ranges', 'Content-Length', 'Content-Type'],
-    })
-  );
+    })(req, res, next);
+  });
 
   if (config.nodeEnv !== 'test') {
     app.use(morgan('dev'));

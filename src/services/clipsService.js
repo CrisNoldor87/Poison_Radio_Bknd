@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { resolveAudioMimeType } from './driveService.js';
@@ -93,11 +94,17 @@ function parseDuration(rawValue) {
 }
 
 export function createClipsService(config) {
-  const storageDir = config.clipsStorageDir;
-  const manifestPath = path.join(storageDir, 'manifest.json');
+  let storageDir = config.clipsStorageDir || path.join(os.tmpdir(), 'schizoid-radio-clips');
+  let manifestPath = path.join(storageDir, 'manifest.json');
 
   function ensureStorageDir() {
-    fs.mkdirSync(storageDir, { recursive: true });
+    try {
+      fs.mkdirSync(storageDir, { recursive: true });
+    } catch {
+      storageDir = path.join(os.tmpdir(), 'schizoid-radio-clips');
+      manifestPath = path.join(storageDir, 'manifest.json');
+      fs.mkdirSync(storageDir, { recursive: true });
+    }
   }
 
   function readManifest() {

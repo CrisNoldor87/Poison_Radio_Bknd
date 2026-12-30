@@ -13,9 +13,9 @@ const RIP_NOISE_PATTERNS = [
   /\b(?:www\.[a-z0-9.-]+\.[a-z]{2,})\b/gi,
 ];
 
-// Palabras que indican un nombre de archivo genérico sin título real (ej. "01", "Pista 2", "Track 05")
+// Palabras que indican un nombre de archivo genérico sin título real (ej. "01", "Pista 2", "Track 05", "Track-03", "Pista_01")
 const GENERIC_PLACEHOLDER_PATTERN =
-  /^(?:(?:track|pista|audio|song|cancion|canción|tema|cd|disc|disco)\s*#?\s*\d{1,3}|\d{1,3}|[a-d]\d{1,2})$/i;
+  /^(?:(?:track|pista|audio|song|cancion|canción|tema|cd|disc|disco)[-_.\s]*#?[-_.\s]*\d{1,3}|\d{1,3}|[a-d]\d{1,2})$/i;
 
 export function toSmartTitleCase(text = '') {
   const clean = String(text || '').trim();

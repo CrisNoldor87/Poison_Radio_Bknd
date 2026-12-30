@@ -295,8 +295,10 @@ export function mergeEmbeddedTags(baseline, embedded) {
     }
   }
 
-  const realArtist = cleanTagText(embedded.artist) || cleanTagText(embedded.albumArtist);
-  const realAlbum = cleanTagText(embedded.album);
+  const rawArtist = cleanTagText(embedded.artist) || cleanTagText(embedded.albumArtist);
+  const realArtist = rawArtist && !GENERIC_PLACEHOLDER_PATTERN.test(rawArtist) ? rawArtist : '';
+  const rawAlbum = cleanTagText(embedded.album);
+  const realAlbum = rawAlbum && !GENERIC_PLACEHOLDER_PATTERN.test(rawAlbum) ? rawAlbum : '';
   const realGenre = cleanTagText(embedded.genre);
   const realYear =
     Number.isInteger(embedded.year) && embedded.year >= 1920 && embedded.year <= new Date().getFullYear() + 1

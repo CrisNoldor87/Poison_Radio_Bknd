@@ -286,12 +286,47 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
     advanceTimer.unref?.();
   }
 
-  function serializeState() {
+  function toPublicBroadcastItem(item) {
+    if (!item) {
+      return null;
+    }
+
+    const isClip = item.type === 'clip';
+    return {
+      queueKey: item.queueKey,
+      type: item.type,
+      id: item.id,
+      title: item.title,
+      artist: isClip ? 'Schizoid Radio' : item.artist || 'Artista desconocido',
+      album: isClip ? '' : item.album || '',
+      year: isClip ? null : item.year || null,
+      genre: isClip ? 'Schizoid Radio' : item.genre || 'General',
+      streamUrl: item.streamUrl,
+      durationSeconds: item.durationSeconds,
+    };
+  }
+
+  function toPublicHistoryItem(entry) {
+    const isClip = entry.type === 'clip';
+    return {
+      queueKey: entry.queueKey,
+      id: entry.id,
+      type: entry.type,
+      title: entry.title,
+      artist: isClip ? 'Schizoid Radio' : entry.artist || '',
+      album: isClip ? '' : entry.album || '',
+      year: isClip ? null : entry.year || null,
+      genre: isClip ? 'Schizoid Radio' : entry.genre || 'General',
+      playedAtMs: entry.playedAtMs,
+    };
+  }
+
+  function serializeState({ includeAdminDetails = false } = {}) {
     const serverTimeMs = now();
     const settings = clipsService.getBroadcastSettings();
 
     if (!currentItem) {
-      return {
+      const baseEmpty = {
         stationName: 'Schizoid Radio',
         live: false,
         serverTimeMs,
@@ -299,19 +334,26 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
         remainingSeconds: 0,
         currentItem: null,
         nextItem: null,
-        history,
+        history: includeAdminDetails ? history : history.map(toPublicHistoryItem),
         listenersCount: sseClients.size,
-        totalTracks: allTracks.length,
-        genres: availableGenres,
-        broadcastSettings: settings,
       };
+
+      if (includeAdminDetails) {
+        return {
+          ...baseEmpty,
+          totalTracks: allTracks.length,
+          genres: availableGenres,
+          broadcastSettings: settings,
+        };
+      }
+      return baseEmpty;
     }
 
     const elapsedSeconds = Math.max(0, (serverTimeMs - currentItem.startedAtMs) / 1000);
     const offsetSeconds = Math.min(elapsedSeconds, Math.max(0, currentItem.durationSeconds - 0.5));
     const remainingSeconds = Math.max(0, currentItem.durationSeconds - elapsedSeconds);
 
-    return {
+    const baseLive = {
       stationName: 'Schizoid Radio',
       live: true,
       serverTimeMs,
@@ -319,14 +361,22 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
       endsAtMs: currentItem.startedAtMs + currentItem.durationSeconds * 1000,
       offsetSeconds: Math.round(offsetSeconds * 100) / 100,
       remainingSeconds: Math.round(remainingSeconds * 100) / 100,
-      currentItem,
-      nextItem,
-      history,
+      currentItem: includeAdminDetails ? currentItem : toPublicBroadcastItem(currentItem),
+      nextItem: includeAdminDetails ? nextItem : toPublicBroadcastItem(nextItem),
+      history: includeAdminDetails ? history : history.map(toPublicHistoryItem),
       listenersCount: sseClients.size,
-      totalTracks: allTracks.length,
-      genres: availableGenres,
-      broadcastSettings: settings,
     };
+
+    if (includeAdminDetails) {
+      return {
+        ...baseLive,
+        totalTracks: allTracks.length,
+        genres: availableGenres,
+        broadcastSettings: settings,
+      };
+    }
+
+    return baseLive;
   }
 
   function broadcastEvent(eventName, payload) {
@@ -436,10 +486,10 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
     await initPromise;
   }
 
-  async function getNowState() {
+  async function getNowState({ includeAdminDetails = false } = {}) {
     await ensureInitialized();
     catchUpIfNeeded();
-    return serializeState();
+    return serializeState({ includeAdminDetails });
   }
 
   function reportDuration({ itemId, durationSeconds }) {
@@ -475,7 +525,7 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
   async function skipCurrent() {
     await ensureInitialized();
     advanceBroadcast();
-    return serializeState();
+    return serializeState({ includeAdminDetails: true });
   }
 
   async function triggerClip(clipId, mode = 'next') {
@@ -497,7 +547,7 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
       songsSinceLastClip = 0;
       scheduleNextAdvance();
       broadcastEvent('broadcast_update', serializeState());
-      return serializeState();
+      return serializeState({ includeAdminDetails: true });
     }
 
     // Modo 'next': reemplaza o antepone la siguiente pieza con la cuña seleccionada
@@ -506,7 +556,7 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
     }
     nextItem = clipItem;
     broadcastEvent('broadcast_update', serializeState());
-    return serializeState();
+    return serializeState({ includeAdminDetails: true });
   }
 
   async function updateConfig(patch) {
@@ -523,7 +573,7 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
     broadcastEvent('broadcast_update', serializeState());
     return {
       broadcastSettings: updated,
-      state: serializeState(),
+      state: serializeState({ includeAdminDetails: true }),
     };
   }
 
@@ -540,9 +590,8 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
       nextItem = pickNextScheduledItem({ allowClip: currentItem.type === 'track' });
     }
 
-    const state = serializeState();
-    broadcastEvent('broadcast_update', state);
-    return state;
+    broadcastEvent('broadcast_update', serializeState());
+    return serializeState({ includeAdminDetails: true });
   }
 
   function registerSseClient(req, res) {

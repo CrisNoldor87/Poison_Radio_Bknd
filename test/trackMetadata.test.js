@@ -273,11 +273,24 @@ test('broadcastService enriquece un archivo mal nombrado ("Pista 1.mp3") con sus
     fs.rmSync(clipsDir, { recursive: true, force: true });
   });
 
-  const state = await broadcastService.getNowState();
-  assert.equal(state.currentItem.title, 'War Pigs');
-  assert.equal(state.currentItem.artist, 'Black Sabbath');
-  assert.equal(state.currentItem.album, 'Paranoid');
-  assert.equal(state.currentItem.year, 1970);
-  assert.equal(state.currentItem.trackNumber, 1);
-  assert.equal(state.currentItem.metadataSource, 'ID3v2.3');
+  // Vista pública: solo información editorial de radio online (omite datos técnicos de archivo)
+  const publicState = await broadcastService.getNowState();
+  assert.equal(publicState.currentItem.title, 'War Pigs');
+  assert.equal(publicState.currentItem.artist, 'Black Sabbath');
+  assert.equal(publicState.currentItem.album, 'Paranoid');
+  assert.equal(publicState.currentItem.year, 1970);
+  assert.equal(publicState.currentItem.name, undefined);
+  assert.equal(publicState.currentItem.folder, undefined);
+  assert.equal(publicState.currentItem.size, undefined);
+  assert.equal(publicState.currentItem.trackNumber, undefined);
+  assert.equal(publicState.currentItem.metadataSource, undefined);
+  assert.equal(publicState.totalTracks, undefined);
+
+  // Vista Admin: incluye toda la ficha técnica e interna
+  const adminState = await broadcastService.getNowState({ includeAdminDetails: true });
+  assert.equal(adminState.currentItem.title, 'War Pigs');
+  assert.equal(adminState.currentItem.trackNumber, 1);
+  assert.equal(adminState.currentItem.metadataSource, 'ID3v2.3');
+  assert.equal(adminState.currentItem.name, 'Pista 1.mp3');
+  assert.equal(adminState.totalTracks, 1);
 });

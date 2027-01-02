@@ -124,6 +124,15 @@ export function createAdminRouter({ authService, clipsService, broadcastService 
     }
   });
 
+  router.get('/broadcast/state', authService.requireAdmin, async (_req, res) => {
+    try {
+      const state = await broadcastService.getNowState({ includeAdminDetails: true });
+      return res.json({ state });
+    } catch (err) {
+      return handleAdminError(res, err);
+    }
+  });
+
   router.get('/broadcast/config', authService.requireAdmin, (_req, res) => {
     res.json({
       broadcastSettings: clipsService.getBroadcastSettings(),

@@ -16,6 +16,32 @@ export function isReggaeGenre(genreName = '') {
   return /regg(?:ae|uea?|ue)/i.test(normalized);
 }
 
+const REGGAE_ARTIST_OR_PATH_PATTERN =
+  /\b(?:regg(?:ae|uea?|ue)|bob\s+marley|the\s+wailers|peter\s+tosh|bunny\s+wailer|damian\s+marley|ziggy\s+marley|stephen\s+marley|burning\s+spear|black\s+uhuru|steel\s+pulse|king\s+tubby|skanking)\b/i;
+
+/**
+ * Detecta pistas o subcarpetas de Reggae (incluso si una discografía como Bob Marley
+ * fue alojada dentro de otra carpeta raíz como Hard Rock) para aislarlas en `Reggae`
+ * y respetar estrictamente el límite de 2 franjas diarias de Reggae.
+ */
+export function resolveEffectiveTrackGenre({
+  topGenre = '',
+  folder = '',
+  artist = '',
+  tagGenre = '',
+} = {}) {
+  if (isReggaeGenre(topGenre)) {
+    return topGenre.trim() || 'Reggae';
+  }
+  const probe = `${folder} | ${artist} | ${tagGenre}`
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (REGGAE_ARTIST_OR_PATH_PATTERN.test(probe)) {
+    return 'Reggae';
+  }
+  return String(topGenre || '').trim() || 'General';
+}
+
 /**
  * Construye las 24 franjas horarias del día (00:00 a 23:59, 1 hora por franja).
  * Regla de programación Schizoid Radio:

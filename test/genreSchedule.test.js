@@ -8,6 +8,7 @@ import {
   buildDailyGenreSchedule,
   getSlotSnapshot,
   isReggaeGenre,
+  resolveEffectiveTrackGenre,
   TOTAL_DAILY_SLOTS,
 } from '../src/utils/genreSchedule.js';
 import { createDriveService } from '../src/services/driveService.js';
@@ -19,6 +20,24 @@ test('buildDailyGenreSchedule crea 24 franjas, limita Reggae a solo 2 y reparte 
   assert.equal(isReggaeGenre('regguea'), true);
   assert.equal(isReggaeGenre('Roots Reggae'), true);
   assert.equal(isReggaeGenre('Post punk'), false);
+
+  // Reclasifica subcarpetas de Bob Marley alojadas dentro de otra carpeta hacia Reggae
+  assert.equal(
+    resolveEffectiveTrackGenre({
+      topGenre: 'Hard Rock',
+      folder: 'Hard Rock / Bob Marley - Complete Discography / Bob Marley - 1967 - Keep On Skanking',
+      artist: 'Bob Marley',
+    }),
+    'Reggae'
+  );
+  assert.equal(
+    resolveEffectiveTrackGenre({
+      topGenre: 'Hard Rock',
+      folder: 'Hard Rock / Alice Cooper',
+      artist: 'Alice Cooper',
+    }),
+    'Hard Rock'
+  );
 
   const genres = ['Indie', 'Metal', 'Post punk', 'Reggae', 'Rock', 'Rock esp'];
   const schedule = buildDailyGenreSchedule(genres);

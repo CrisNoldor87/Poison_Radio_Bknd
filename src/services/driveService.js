@@ -3,6 +3,7 @@ import path from 'node:path';
 import { google } from 'googleapis';
 import { buildBaselineTrackMetadata, mergeEmbeddedTags } from '../utils/trackMetadata.js';
 import { parseEmbeddedAudioTags } from '../utils/audioTagReader.js';
+import { resolveEffectiveTrackGenre } from '../utils/genreSchedule.js';
 
 const DRIVE_READONLY_SCOPES = ['https://www.googleapis.com/auth/drive.readonly'];
 const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';
@@ -306,6 +307,12 @@ export function createDriveService(config, options = {}) {
       });
       const cachedEmbedded = embeddedTagsCache.get(file.id);
       const refined = cachedEmbedded ? mergeEmbeddedTags(baseline, cachedEmbedded) : baseline;
+      const effectiveGenre = resolveEffectiveTrackGenre({
+        topGenre: genre || refined.genre,
+        folder,
+        artist: refined.artist,
+        tagGenre: refined.tagGenre || '',
+      });
 
       const normalized = {
         id: file.id,
@@ -315,7 +322,7 @@ export function createDriveService(config, options = {}) {
         album: refined.album,
         year: refined.year,
         trackNumber: refined.trackNumber,
-        genre: genre || refined.genre,
+        genre: effectiveGenre,
         tagGenre: refined.tagGenre || '',
         format: refined.format,
         quality: refined.quality,

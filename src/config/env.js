@@ -48,5 +48,6 @@ export function loadConfig(env = process.env) {
     adminPassword,
     adminJwtSecret: env.ADMIN_JWT_SECRET?.trim() || '',
     clipsStorageDir: resolveProjectPath(env.CLIPS_STORAGE_DIR, './storage/clips'),
+    broadcastTimezone: env.BROADCAST_TIMEZONE?.trim() || 'America/Bogota',
   };
 }

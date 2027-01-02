@@ -20,6 +20,7 @@ export function createApp(config, options = {}) {
     createBroadcastService({
       driveService,
       clipsService,
+      timeZone: config.broadcastTimezone,
     });
 
   app.locals.services = {

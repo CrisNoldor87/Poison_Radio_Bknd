@@ -45,10 +45,15 @@ Motor de emisión continua sincronizada, proxy de streaming de audio en **Node.j
 │   │   ├── clipsService.js         # Almacenamiento de conectores/jingles/publicidades y config
 │   │   └── broadcastService.js     # Reloj maestro de emisión única, rotación, SSE e inyección de cuñas
 │   └── utils/
-│       └── rangeParser.js          # Parser y validador HTTP Range (RFC 9110)
+│       ├── audioTagReader.js       # Lector binario ligero ID3v2/ID3v1/FLAC/MP4/OGG (64 KB Range)
+│       ├── genreSchedule.js        # Programador de 24 franjas horarias por género (máx. 2 Reggae)
+│       ├── rangeParser.js          # Parser y validador HTTP Range (RFC 9110)
+│       └── trackMetadata.js        # Normalizador profesional de metadatos musicales
 └── test/
     ├── api.test.js                 # Pruebas de integración (broadcast, Drive 206, admin, clips, CORS)
-    └── rangeParser.test.js         # Pruebas unitarias de rangos de bytes
+    ├── genreSchedule.test.js       # Pruebas de las 24 franjas por género y límite de Reggae
+    ├── rangeParser.test.js         # Pruebas unitarias de rangos de bytes
+    └── trackMetadata.test.js       # Pruebas de tags binarios y separación de metadatos público vs admin
 ```
 
 ---
@@ -73,6 +78,7 @@ Motor de emisión continua sincronizada, proxy de streaming de audio en **Node.j
 | --- | --- | --- | --- |
 | `POST` | `/api/admin/login` | Pública | Autentica credenciales admin y retorna token Bearer firmado (24h) |
 | `GET` | `/api/admin/me` | Bearer | Verifica sesión activa |
+| `GET` | `/api/admin/broadcast/state` | Bearer | Estado completo con ficha técnica interna (`name`, `folder`, `size`, `metadataSource`, `totalTracks`) |
 | `GET` | `/api/admin/clips` | Bearer | Lista grabaciones subidas y reglas de programación |
 | `POST` | `/api/admin/clips` | Bearer | Sube grabación (`multipart/form-data`: `file`, `title`, `category`, `durationSeconds`, `notes`, `enabled`) |
 | `PATCH` | `/api/admin/clips/:clipId` | Bearer | Activa/pausa en rotación o edita metadatos |
@@ -102,6 +108,7 @@ Categorías soportadas para grabaciones: `connector` (Conector), `jingle` (Jingl
 | `ADMIN_PASSWORD` | No | `schizoid@27` | Contraseña de la cabina de administración |
 | `ADMIN_JWT_SECRET` | Recomendada (prod) | *(derivado)* | Secreto HMAC-SHA256 para firmar tokens de sesión admin |
 | `CLIPS_STORAGE_DIR` | No | `./storage/clips` | Directorio de grabaciones subidas (en Render Persistent Disk ej. `/var/data/clips`) |
+| `BROADCAST_TIMEZONE` | No | `America/Bogota` | Zona horaria IANA para las 24 franjas horarias por género |
 
 ---
 

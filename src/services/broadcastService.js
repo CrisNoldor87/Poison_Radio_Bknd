@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import { CLIP_CATEGORY_LABELS, estimateAudioDurationSeconds } from './clipsService.js';
 import { mergeEmbeddedTags } from '../utils/trackMetadata.js';
+import {
+  DEFAULT_BROADCAST_TIMEZONE,
+  getSlotSnapshot,
+  SCHEDULE_24H_MODE,
+} from '../utils/genreSchedule.js';
 
 const MAX_HISTORY_ITEMS = 15;
 const SSE_HEARTBEAT_MS = 25_000;
@@ -14,11 +19,15 @@ function shuffleArray(items) {
   return copy;
 }
 
-export function createBroadcastService({ driveService, clipsService, now = () => Date.now() }) {
+export function createBroadcastService({
+  driveService,
+  clipsService,
+  now = () => Date.now(),
+  timeZone = DEFAULT_BROADCAST_TIMEZONE,
+}) {
   let allTracks = [];
   let availableGenres = [];
-  let trackQueue = [];
-  let trackCursor = 0;
+  const genreDecks = new Map();
 
   let currentItem = null;
   let nextItem = null;
@@ -32,6 +41,7 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
 
   let initPromise = null;
   let advanceTimer = null;
+  let slotBoundaryTimer = null;
   let heartbeatTimer = null;
 
   function buildTrackItem(track) {
@@ -162,32 +172,58 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
     }
   }
 
-  function getActiveTrackPool() {
+  function resolveScheduleAt(timestampMs = now()) {
     const settings = clipsService.getBroadcastSettings();
-    if (settings.activeGenre && settings.activeGenre !== 'ALL') {
-      const filtered = allTracks.filter((track) => track.genre === settings.activeGenre);
-      if (filtered.length > 0) {
-        return filtered;
-      }
-    }
-    return allTracks;
+    return getSlotSnapshot({
+      genres: availableGenres,
+      timestampMs,
+      timeZone,
+      activeGenreSetting: settings.activeGenre || SCHEDULE_24H_MODE,
+    });
   }
 
   function rebuildTrackQueue() {
-    const pool = getActiveTrackPool();
-    trackQueue = shuffleArray(pool);
-    trackCursor = 0;
+    genreDecks.clear();
   }
 
-  function pickNextTrackItem() {
+  function hasTracksForGenre(genreName) {
+    if (!genreName || genreName === 'ALL') {
+      return allTracks.length > 0;
+    }
+    return allTracks.some((track) => track.genre === genreName);
+  }
+
+  function pickNextTrackItem({ targetTimestampMs = now(), excludeTrackId = null } = {}) {
     if (allTracks.length === 0) {
       return null;
     }
-    if (trackQueue.length === 0 || trackCursor >= trackQueue.length) {
-      rebuildTrackQueue();
+
+    const { currentSlot } = resolveScheduleAt(targetTimestampMs);
+    const targetGenre = currentSlot.effectiveGenre;
+
+    let pool = allTracks;
+    let deckKey = '__ALL__';
+
+    if (targetGenre && targetGenre !== 'ALL') {
+      const matching = allTracks.filter((track) => track.genre === targetGenre);
+      if (matching.length > 0) {
+        pool = matching;
+        deckKey = targetGenre;
+      }
     }
-    const track = trackQueue[trackCursor];
-    trackCursor += 1;
+
+    let deck = genreDecks.get(deckKey);
+    if (!deck || deck.items.length === 0 || deck.cursor >= deck.items.length) {
+      const shuffled = shuffleArray(pool);
+      if (excludeTrackId && shuffled.length > 1 && shuffled[0].id === excludeTrackId) {
+        [shuffled[0], shuffled[1]] = [shuffled[1], shuffled[0]];
+      }
+      deck = { items: shuffled, cursor: 0 };
+      genreDecks.set(deckKey, deck);
+    }
+
+    const track = deck.items[deck.cursor];
+    deck.cursor += 1;
     return track ? buildTrackItem(track) : null;
   }
 
@@ -210,7 +246,11 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
     return buildClipItem(clip);
   }
 
-  function pickNextScheduledItem({ allowClip = true } = {}) {
+  function pickNextScheduledItem({
+    allowClip = true,
+    targetTimestampMs = now(),
+    excludeTrackId = null,
+  } = {}) {
     if (forcedNextQueue.length > 0) {
       const forcedClipId = forcedNextQueue.shift();
       try {
@@ -235,7 +275,7 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
       }
     }
 
-    const nextTrack = pickNextTrackItem();
+    const nextTrack = pickNextTrackItem({ targetTimestampMs, excludeTrackId });
     if (nextTrack) {
       songsSinceLastClip += 1;
       return nextTrack;
@@ -269,11 +309,48 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
     }
   }
 
+  function scheduleSlotBoundaryCheck() {
+    if (slotBoundaryTimer) {
+      clearTimeout(slotBoundaryTimer);
+      slotBoundaryTimer = null;
+    }
+    const { msUntilNextSlot } = resolveScheduleAt(now());
+    slotBoundaryTimer = setTimeout(() => {
+      scheduleSlotBoundaryCheck();
+      if (currentItem) {
+        const expectedNextStartMs = Math.max(
+          now(),
+          currentItem.startedAtMs + currentItem.durationSeconds * 1000
+        );
+        const { currentSlot: upcomingSlot } = resolveScheduleAt(expectedNextStartMs);
+        if (
+          nextItem &&
+          nextItem.type === 'track' &&
+          upcomingSlot.effectiveGenre !== 'ALL' &&
+          hasTracksForGenre(upcomingSlot.effectiveGenre) &&
+          nextItem.genre !== upcomingSlot.effectiveGenre
+        ) {
+          const replacement = pickNextTrackItem({
+            targetTimestampMs: expectedNextStartMs,
+            excludeTrackId: currentItem.id,
+          });
+          if (replacement) {
+            nextItem = replacement;
+            enrichTrackItemMetadata(nextItem);
+          }
+        }
+      }
+      broadcastEvent('broadcast_update', serializeState());
+    }, msUntilNextSlot + 50);
+    slotBoundaryTimer.unref?.();
+  }
+
   function scheduleNextAdvance() {
     if (advanceTimer) {
       clearTimeout(advanceTimer);
       advanceTimer = null;
     }
+    scheduleSlotBoundaryCheck();
     if (!currentItem) {
       return;
     }
@@ -324,6 +401,7 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
   function serializeState({ includeAdminDetails = false } = {}) {
     const serverTimeMs = now();
     const settings = clipsService.getBroadcastSettings();
+    const scheduleSnap = resolveScheduleAt(serverTimeMs);
 
     if (!currentItem) {
       const baseEmpty = {
@@ -336,6 +414,9 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
         nextItem: null,
         history: includeAdminDetails ? history : history.map(toPublicHistoryItem),
         listenersCount: sseClients.size,
+        currentSlot: scheduleSnap.currentSlot,
+        nextSlot: scheduleSnap.nextSlot,
+        dailySchedule: scheduleSnap.dailySchedule,
       };
 
       if (includeAdminDetails) {
@@ -365,6 +446,9 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
       nextItem: includeAdminDetails ? nextItem : toPublicBroadcastItem(nextItem),
       history: includeAdminDetails ? history : history.map(toPublicHistoryItem),
       listenersCount: sseClients.size,
+      currentSlot: scheduleSnap.currentSlot,
+      nextSlot: scheduleSnap.nextSlot,
+      dailySchedule: scheduleSnap.dailySchedule,
     };
 
     if (includeAdminDetails) {
@@ -394,11 +478,37 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
   }
 
   function advanceBroadcast() {
+    const previousTrackId = currentItem?.type === 'track' ? currentItem.id : null;
     if (currentItem) {
       pushToHistory(currentItem);
     }
 
-    const upcoming = nextItem || pickNextScheduledItem({ allowClip: true });
+    const currentTimeMs = now();
+    const { currentSlot: activeSlot } = resolveScheduleAt(currentTimeMs);
+    let candidate = nextItem;
+
+    // Si cambió la franja horaria y el candidato preencolado pertenece a otro género,
+    // reelegimos inmediatamente respetando el género de la franja actual.
+    if (
+      candidate &&
+      candidate.type === 'track' &&
+      activeSlot.effectiveGenre !== 'ALL' &&
+      hasTracksForGenre(activeSlot.effectiveGenre) &&
+      candidate.genre !== activeSlot.effectiveGenre
+    ) {
+      candidate = pickNextTrackItem({
+        targetTimestampMs: currentTimeMs,
+        excludeTrackId: previousTrackId,
+      });
+    }
+
+    const upcoming =
+      candidate ||
+      pickNextScheduledItem({
+        allowClip: true,
+        targetTimestampMs: currentTimeMs,
+        excludeTrackId: previousTrackId,
+      });
     if (!upcoming) {
       currentItem = null;
       nextItem = null;
@@ -409,9 +519,14 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
 
     currentItem = {
       ...upcoming,
-      startedAtMs: now(),
+      startedAtMs: currentTimeMs,
     };
-    nextItem = pickNextScheduledItem({ allowClip: currentItem.type === 'track' });
+    const nextExpectedStartMs = currentItem.startedAtMs + currentItem.durationSeconds * 1000;
+    nextItem = pickNextScheduledItem({
+      allowClip: currentItem.type === 'track',
+      targetTimestampMs: nextExpectedStartMs,
+      excludeTrackId: currentItem.type === 'track' ? currentItem.id : previousTrackId,
+    });
     scheduleNextAdvance();
     broadcastEvent('broadcast_update', serializeState());
 
@@ -458,13 +573,19 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
           }
         }
 
-        const first = pickNextScheduledItem({ allowClip: false });
+        const startMs = now();
+        const first = pickNextScheduledItem({ allowClip: false, targetTimestampMs: startMs });
         if (first) {
           currentItem = {
             ...first,
-            startedAtMs: now(),
+            startedAtMs: startMs,
           };
-          nextItem = pickNextScheduledItem({ allowClip: currentItem.type === 'track' });
+          const nextExpectedStartMs = currentItem.startedAtMs + currentItem.durationSeconds * 1000;
+          nextItem = pickNextScheduledItem({
+            allowClip: currentItem.type === 'track',
+            targetTimestampMs: nextExpectedStartMs,
+            excludeTrackId: currentItem.type === 'track' ? currentItem.id : null,
+          });
           // Esperamos brevemente (máx. 800 ms) para intentar entregar la primera pista ya con ID3/FLAC reales
           let raceTimer = null;
           await Promise.race([
@@ -538,7 +659,12 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
         pushToHistory(currentItem);
       }
       const upcomingTrack =
-        nextItem && nextItem.type === 'track' ? nextItem : pickNextTrackItem();
+        nextItem && nextItem.type === 'track'
+          ? nextItem
+          : pickNextTrackItem({
+              targetTimestampMs: now() + clipItem.durationSeconds * 1000,
+              excludeTrackId: currentItem?.type === 'track' ? currentItem.id : null,
+            });
       currentItem = {
         ...clipItem,
         startedAtMs: now(),
@@ -566,7 +692,16 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
     if (previous.activeGenre !== updated.activeGenre && allTracks.length > 0) {
       rebuildTrackQueue();
       if (currentItem) {
-        nextItem = pickNextScheduledItem({ allowClip: currentItem.type === 'track' });
+        const nextExpectedStartMs = Math.max(
+          now(),
+          currentItem.startedAtMs + currentItem.durationSeconds * 1000
+        );
+        nextItem = pickNextScheduledItem({
+          allowClip: currentItem.type === 'track',
+          targetTimestampMs: nextExpectedStartMs,
+          excludeTrackId: currentItem.type === 'track' ? currentItem.id : null,
+        });
+        enrichTrackItemMetadata(nextItem);
       }
     }
 
@@ -580,14 +715,27 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
   async function refreshLibrary() {
     await loadTracksIntoEngine({ forceRefresh: true });
     if (!currentItem) {
-      const first = pickNextScheduledItem({ allowClip: false });
+      const startMs = now();
+      const first = pickNextScheduledItem({ allowClip: false, targetTimestampMs: startMs });
       if (first) {
-        currentItem = { ...first, startedAtMs: now() };
-        nextItem = pickNextScheduledItem({ allowClip: currentItem.type === 'track' });
+        currentItem = { ...first, startedAtMs: startMs };
+        nextItem = pickNextScheduledItem({
+          allowClip: currentItem.type === 'track',
+          targetTimestampMs: startMs + currentItem.durationSeconds * 1000,
+          excludeTrackId: currentItem.type === 'track' ? currentItem.id : null,
+        });
         scheduleNextAdvance();
       }
     } else {
-      nextItem = pickNextScheduledItem({ allowClip: currentItem.type === 'track' });
+      const nextExpectedStartMs = Math.max(
+        now(),
+        currentItem.startedAtMs + currentItem.durationSeconds * 1000
+      );
+      nextItem = pickNextScheduledItem({
+        allowClip: currentItem.type === 'track',
+        targetTimestampMs: nextExpectedStartMs,
+        excludeTrackId: currentItem.type === 'track' ? currentItem.id : null,
+      });
     }
 
     broadcastEvent('broadcast_update', serializeState());
@@ -650,6 +798,10 @@ export function createBroadcastService({ driveService, clipsService, now = () =>
     if (advanceTimer) {
       clearTimeout(advanceTimer);
       advanceTimer = null;
+    }
+    if (slotBoundaryTimer) {
+      clearTimeout(slotBoundaryTimer);
+      slotBoundaryTimer = null;
     }
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);

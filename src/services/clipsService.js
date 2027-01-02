@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { resolveAudioMimeType } from './driveService.js';
+import { SCHEDULE_24H_MODE } from '../utils/genreSchedule.js';
 
 export const CLIP_CATEGORIES = ['connector', 'jingle', 'ad', 'utility'];
 
@@ -16,7 +17,8 @@ export const CLIP_CATEGORY_LABELS = {
 const DEFAULT_BROADCAST_SETTINGS = {
   insertClipEveryNSongs: 2,
   enabledCategories: [...CLIP_CATEGORIES],
-  activeGenre: 'ALL',
+  activeGenre: SCHEDULE_24H_MODE,
+  scheduleVersion: 2,
 };
 
 export class ClipNotFoundError extends Error {
@@ -122,6 +124,14 @@ export function createClipsService(config) {
       const clips = Array.isArray(parsed.clips) ? parsed.clips : [];
       const settings = parsed.broadcastSettings || {};
 
+      const rawActiveGenre =
+        typeof settings.activeGenre === 'string' && settings.activeGenre.trim()
+          ? settings.activeGenre.trim()
+          : SCHEDULE_24H_MODE;
+      const isLegacyUnmigrated = !settings.scheduleVersion || settings.scheduleVersion < 2;
+      const resolvedActiveGenre =
+        isLegacyUnmigrated && rawActiveGenre === 'ALL' ? SCHEDULE_24H_MODE : rawActiveGenre;
+
       return {
         clips,
         broadcastSettings: {
@@ -134,10 +144,8 @@ export function createClipsService(config) {
           enabledCategories: Array.isArray(settings.enabledCategories)
             ? settings.enabledCategories.filter((c) => CLIP_CATEGORIES.includes(c))
             : [...DEFAULT_BROADCAST_SETTINGS.enabledCategories],
-          activeGenre:
-            typeof settings.activeGenre === 'string' && settings.activeGenre.trim()
-              ? settings.activeGenre.trim()
-              : 'ALL',
+          activeGenre: resolvedActiveGenre,
+          scheduleVersion: 2,
         },
       };
     } catch {
@@ -349,9 +357,10 @@ export function createClipsService(config) {
     }
 
     if (patch.activeGenre !== undefined) {
-      const genre = String(patch.activeGenre || 'ALL').trim();
-      next.activeGenre = genre || 'ALL';
+      const genre = String(patch.activeGenre || SCHEDULE_24H_MODE).trim();
+      next.activeGenre = genre || SCHEDULE_24H_MODE;
     }
+    next.scheduleVersion = 2;
 
     manifest.broadcastSettings = next;
     writeManifest(manifest);
